@@ -8,7 +8,7 @@ class JPEGDEC;
 
 namespace nxo {
 
-// Allocates the accumulator (w×h×3 uint16_t in PSRAM). false = out of memory.
+// Allocates the accumulator (w×h×3 uint16_t in PSRAM, in bands). false = out of memory.
 bool stackBegin(int w, int h);
 // Decodes a JPEG frame of the size given to stackBegin and adds it. false = didn't fit (failure or cap).
 bool stackAddJpeg(JPEGDEC& dec, uint8_t* jpg, size_t len);

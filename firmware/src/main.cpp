@@ -933,23 +933,10 @@ static void finishCapture(nxo::FxImage* fx = nullptr) {
 
 // ─── Long exposure ───────────────────────────────────────────────────────────
 // XGA frames stacked over leSeconds with the sensor's AE free-running (nxo_longexp);
-// the average goes through the same look and the same ending as a normal photo.
+// the average goes through the same look and the same ending as a normal photo. The viewfinder
+// already runs in XGA JPEG with converged exposure: it stacks without reinitializing the sensor.
 
 static const int LE_W = 1024, LE_H = 768;
-
-// The AE starts at maximum and comes down: it converges sooner than climbing from zero.
-static void lePrimeSensor() {
-    if (sensor_t* s = esp_camera_sensor_get()) {
-        s->set_exposure_ctrl(s, 1);
-        s->set_gain_ctrl(s, 1);
-        s->set_aec_value(s, AEC_MAX);
-        s->set_agc_gain(s, 30);
-    }
-    for (int i = 0; i < 15; i++) {
-        if (camera_fb_t* fb = esp_camera_fb_get()) esp_camera_fb_return(fb);
-        delay(1);
-    }
-}
 
 // Adds frames until the time is up; the reticle shows the remaining seconds.
 static void leCollect(unsigned long ms) {
@@ -971,11 +958,11 @@ static void leCollect(unsigned long ms) {
     }
 }
 
-// Develops the stack and leaves it as photoBuf. Always frees the accumulator.
-static bool leDevelop() {
+// Develops the stack into bgr (allocated before the accumulator: 2.4 MB contiguous isn't
+// always free afterwards) and leaves it as photoBuf. Frees bgr and the accumulator.
+static bool leDevelop(uint8_t* bgr) {
     const size_t bytes = (size_t)LE_W * LE_H * 3;
-    uint8_t* bgr = (uint8_t*)ps_malloc(bytes);
-    bool ok = bgr && nxo::stackDevelop(bgr);
+    bool ok = nxo::stackDevelop(bgr);
     nxo::stackEnd();
     uint8_t* jpg = nullptr;
     size_t len = 0;
@@ -992,17 +979,19 @@ static bool leDevelop() {
 
 void takeLongExposure() {
     nxo::capWaitStart(tft, "SENSOR");
-    if (!initCamera(PIXFORMAT_JPEG, FRAMESIZE_XGA, 12, 2)) { abortCapture(); return; }
-    lePrimeSensor();
-    if (!nxo::stackBegin(LE_W, LE_H)) {
+    if (!camWake()) { abortCapture(); return; }
+    uint8_t* bgr = (uint8_t*)ps_malloc((size_t)LE_W * LE_H * 3);
+    if (!bgr || !nxo::stackBegin(LE_W, LE_H)) {
+        free(bgr);
+        nxo::capWaitStop();             // the reticle releases the panel before the message
         nxo::screenMessage(tft, "ERROR", "PSRAM ERROR", nullptr, nxo::pal.accent);
         delay(2000);
         abortCapture(); return;
     }
     leCollect((unsigned long)leSeconds * 1000UL);
     nxo::capWaitPhase("SHOT");
-    if (!nxo::stackFrames() || !leDevelop()) { nxo::stackEnd(); abortCapture(); return; }
-    camSleep();                         // with the AE forced: the viewfinder reinits it
+    if (!nxo::stackFrames()) { free(bgr); nxo::stackEnd(); abortCapture(); return; }
+    if (!leDevelop(bgr)) { abortCapture(); return; }
 
     nxo::FxImage look;
     bool hasLook = false;
