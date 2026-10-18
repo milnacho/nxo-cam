@@ -1,8 +1,10 @@
-# NXO cam
+# NXO Glitch Cam (NGC)
 
-A homemade pocket digital camera: an ESP32-S3 with an OV5640 sensor, a 2" screen, live effects and a WiFi gallery for getting photos onto your phone with no cables or apps. The enclosure is parametric and 3D-printable.
+A pocket digital camera that glitches photos as you take them: pixel sort, chromatic aberration, 8-bit. It's an ESP32-S3 with an OV5640 sensor and a 2" screen, with a WiFi gallery for getting photos onto your phone with no cables or apps. The enclosure is parametric and 3D-printable.
 
-![NXO cam](case/build/render/1-screen.png)
+The NGC is the first model in the NXO line.
+
+![NXO Glitch Cam](case/build/render/1-screen.png)
 
 ## Usage
 
