@@ -48,7 +48,6 @@ void cellOutline(Adafruit_GFX& g, int x, int y, int w, int h, uint16_t c) {
     g.drawFastVLine(x, y, h, c);
 }
 
-void cellClear(Adafruit_GFX& g, int x, int y, int w, int h) { g.fillRect(x, y, w, h, pal.blk); }
 
 // ── text ──
 void textAt(Adafruit_GFX& g, const char* s, int x, int y, uint8_t size, uint16_t c) {

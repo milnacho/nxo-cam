@@ -20,7 +20,7 @@ inline bool compact() { return DIV != 1; }
 // NXO palette (RGB 0-255), from the enclosure filaments. Changing it here changes boot and menu.
 constexpr uint8_t PAL_MAIN[3]   = { 242, 140, 40 };   // tangerine: text, borders, active cell
 constexpr uint8_t PAL_DIM[3]    = { 64, 30, 8 };      // deep tangerine: inactive, scanlines
-constexpr uint8_t PAL_ACCENT[3] = { 242, 222, 54 };   // lemon: failure / FORMAT / warning
+constexpr uint8_t PAL_ACCENT[3] = { 242, 222, 54 };   // lemon: failure / delete / warning
 
 struct Palette {
     uint16_t main, dim, accent, mid, fade1, fade2;
@@ -37,7 +37,6 @@ int  cut();                                            // 9 px on large, 4 on co
 int  cellRowW(int r, int w);
 void cellFill(Adafruit_GFX& g, int x, int y, int w, int h, uint16_t c);
 void cellOutline(Adafruit_GFX& g, int x, int y, int w, int h, uint16_t c);
-void cellClear(Adafruit_GFX& g, int x, int y, int w, int h);
 
 // ── text (size already scaled by the caller, with TS()) ──
 void textAt(Adafruit_GFX& g, const char* s, int x, int y, uint8_t size, uint16_t c);

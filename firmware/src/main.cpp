@@ -54,10 +54,10 @@ static const unsigned long BL_OFF_MS = 60000;   // 60s -> fully off
 static const uint8_t       BL_DIM_PCT = 15;     // % of the chosen brightness when dimmed
 
 // Controls
-#define BTN_PIN  41
-#define JOY_X     1
-#define JOY_Y     2
-#define JOY_SW   42
+#define BTN_PIN  41           // shutter button
+#define ENC_A     1           // encoder EC11
+#define ENC_B     2
+#define ENC_SW   42           // encoder push button
 
 // RGB LED (WS2812 on GPIO48). With digitalWrite it ended up an arbitrary color
 // (green) at full blast. Everything is scaled by LED_PCT so it doesn't dazzle.
@@ -171,12 +171,7 @@ static nxo::MenuModel mm;               // menu drawing model (kept in sync by s
 static bool     vfNeedsClear = true;
 
 static int  leSeconds    = 0;   // 0=OFF, 3, 5, 10
-// ─── EC11 rotary encoder instead of the joystick ──────────────────────────
-// A and B on the joystick axis pins, SW on the same joystick pin
-// (the code already reads it with digitalRead as "back"). Turning emulates the Y/X axis:
-// that way all the existing navigation works unchanged.
-#define ENC_A  JOY_X
-#define ENC_B  JOY_Y
+// ─── EC11 rotary encoder ───────────────────────────────────────────────────
 
 static volatile int8_t encAccum   = 0;   // detents waiting to be consumed
 static volatile int8_t encSubStep = 0;   // transitions within a detent
@@ -204,17 +199,14 @@ static void IRAM_ATTR encoderISR() {
     else if (encSubStep <= -4) { if (encAccum > -8) encAccum--; encSubStep = 0; encMoved = true; }
 }
 
-// Emulates the joystick's analog reading: <1000 = up/left, >3000 = down/right.
 // Consumes one detent per call so each dial step is one movement.
-static inline int joyRead(int pin) {
-    (void)pin;
+// +1 / -1 depending on rotation direction, 0 if no steps are pending.
+static inline int encStep() {
     noInterrupts();
     int8_t a = encAccum;
     if (a > 0) encAccum--; else if (a < 0) encAccum++;
     interrupts();
-    if (a > 0) return 500;
-    if (a < 0) return 3500;
-    return 2048;
+    return (a > 0) - (a < 0);
 }
 
 static int  evComp       = 0;    // exposure compensation: -3 to +3 stops
@@ -740,7 +732,6 @@ static uint16_t* capBuf = nullptr;
 // ─── JPEG preview on the TFT ────────────────────────────────────────────────────
 
 static JPEGDEC  _jpeg;
-static int16_t  _pvX = 0, _pvY = 0;
 
 // Full-screen preview: the photo (1024x768) is decoded at 1/4 (256x192)
 // into a PSRAM buffer and then scaled to the panel's 320x240.
@@ -925,7 +916,7 @@ static void finishCapture(nxo::FxImage* fx = nullptr) {
     // Closes with the shutter button or the encoder click (whichever is wired)
     unsigned long t0 = millis();
     while (millis() - t0 < 6000) {
-        if (digitalRead(BTN_PIN) == LOW || digitalRead(JOY_SW) == LOW) { delay(180); break; }
+        if (digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW) { delay(180); break; }
         delay(10);
     }
     vfNeedsClear = true;
@@ -1191,7 +1182,7 @@ void setup() {
     Serial.printf("[BOOT] reason=%d heap=%u\n", esp_reset_reason(), esp_get_free_heap_size());
     pinMode(BTN_PIN,   INPUT_PULLUP);
     ledOff();
-    pinMode(JOY_SW,  INPUT_PULLUP);
+    pinMode(ENC_SW,  INPUT_PULLUP);
     pinMode(ENC_A,   INPUT_PULLUP);
     pinMode(ENC_B,   INPUT_PULLUP);
     // Interrupt-driven: the loop runs at ~4 fps and would miss dial steps
@@ -1324,8 +1315,6 @@ void switchToDirectAP() {
 }
 
 
-static const char* GALLERY_URL = "http://192.168.4.1/gallery";
-
 // The network turns itself off after this long without any phone connected, counted
 // from leaving its screen or from when the last one leaves.
 static const unsigned long AP_IDLE_MS = 3UL * 60 * 1000;
@@ -1341,7 +1330,7 @@ static void apService() {
     blNoteActivity();
 }
 
-static bool exitPressed() { return digitalRead(BTN_PIN) == LOW || digitalRead(JOY_SW) == LOW; }
+static bool exitPressed() { return digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW; }
 static void waitRelease() { while (exitPressed()) delay(10); }
 
 static void startAp() {
@@ -1520,7 +1509,7 @@ static EncClick readEncoderClick() {
     static unsigned long downAt   = 0;
     static bool          longDone = false;
     EncClick r = ENC_NONE;
-    bool sw = digitalRead(JOY_SW);
+    bool sw = digitalRead(ENC_SW);
 
     if (sw == LOW && prev == HIGH) { downAt = millis(); longDone = false; }
     else if (sw == LOW && !longDone && millis() - downAt > 600) {
@@ -1559,9 +1548,8 @@ void handleButton() {
 void handleMenuInput() {
     static unsigned long lastMove = 0;
     if (millis() - lastMove < 30) return;
-    int y = joyRead(JOY_Y);
-    if (y < 1000)      { menuTurn(-1); lastMove = millis(); }
-    else if (y > 3000) { menuTurn(+1); lastMove = millis(); }
+    int d = encStep();
+    if (d) { menuTurn(-d); lastMove = millis(); }
 }
 
 
@@ -1571,10 +1559,10 @@ void handleVfInput() {
 
     if (millis() - lastMove < 60) return;
 
-    int y = joyRead(JOY_Y);
+    int d = encStep();
     int newEv = evComp;
-    if      (y < 1000 && evComp < 3)  newEv++;
-    else if (y > 3000 && evComp > -3) newEv--;
+    if      (d > 0 && evComp < 3)  newEv++;
+    else if (d < 0 && evComp > -3) newEv--;
     if (newEv == evComp) return;
 
     evComp = newEv;
@@ -1595,7 +1583,7 @@ void loop() {
     // User activity: turning the dial or holding any button down.
     // Read straight from the pin so it doesn't interfere with the edge detectors.
     if (encMoved) { encMoved = false; blNoteActivity(); }
-    if (digitalRead(BTN_PIN) == LOW || digitalRead(JOY_SW) == LOW) blNoteActivity();
+    if (digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW) blNoteActivity();
     blUpdate();
 
     handleButton();
