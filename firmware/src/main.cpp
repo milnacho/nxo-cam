@@ -317,6 +317,7 @@ static void vfApplyExposure() {
 //   c/t/b/p VAL   contrast / saturation / brightness / sharpness (-3..3)
 //   r0/r1    gamma (raw_gma)      n0/n1  lens correction (lenc)
 //   m VAL    driver ae_level (-5..5)   q VAL  wb_mode (0..4)
+//   Q VAL    sensor JPEG quality (0..63, lower = better) live and for the next inits
 //   x REG    reads a register (hex)        y REG VAL  writes a register (hex)
 //   P        takes a photo (like the trigger)   j  dumps the last JPEG: "[JPEG] len" + bytes
 //   A        plays the capture animation (negative + develop) without taking a photo, ~4 s
@@ -326,6 +327,10 @@ static bool  dbgPhotoReq   = false;
 static bool dbgAnimReq  = false;   // A: plays the capture animation without taking a photo
 static int  photoDiscards = 0;     // frames discarded before the photo: the viewfinder already runs in the photo mode,
                                    // so AE/AWB have converged. D N over serial to test.
+// Sensor JPEG quality (0..63, lower = better), the same for viewfinder and photo: the photo is a
+// viewfinder frame. Ceiling: the driver reserves width*height/5 per frame (157 KB at XGA) and
+// drops those that don't fit. Q N over serial to test.
+static uint8_t camQuality = 12;
 static int   dbgLumaFrames = 0;
 static bool  dbgAwb        = true;
 
@@ -395,6 +400,8 @@ static void serialDebugPoll() {
         case 'n': if (s) s->set_lenc(s, v != 0);     break;
         case 'm': if (s) s->set_ae_level(s, constrain(v, -5, 5)); break;
         case 'q': if (s) s->set_wb_mode(s, constrain(v, 0, 4));   break;
+        case 'Q': camQuality = (uint8_t)constrain(v, 0, 63); if (s) s->set_quality(s, camQuality);
+                  Serial.printf("[Q] quality=%d\n", camQuality); break;
         case 'x': { int reg = (int)strtol(line + 1, nullptr, 16);
                     if (s) Serial.printf("[R] %04X = %02X\n", reg, s->get_reg(s, reg, 0xFF)); break; }
         case 'y': { char* e; int reg = (int)strtol(line + 1, &e, 16); int val = (int)strtol(e, nullptr, 16);
@@ -596,7 +603,7 @@ static bool camInVfMode() { return camAwake && camFmt == VF_FMT && camSize == VF
 static bool camWake() {
     if (camInVfMode()) return true;
     Serial.println("[CAM] wake");
-    return initCamera(VF_FMT, VF_SIZE, 12, 2);
+    return initCamera(VF_FMT, VF_SIZE, camQuality, 2);
 }
 
 // ─── Viewfinder / VF ─────────────────────────────────────────────────────────
@@ -1016,7 +1023,7 @@ void takePhoto() {
 
     camera_fb_t* fb = esp_camera_fb_get();
     nxo::capWaitPhase("SHOT");
-    Serial.printf("[T] init=%lu discards=%lu(x%d) capture=%lu ms\n", (unsigned long)(tInit - tT0), (unsigned long)(tDisc - tInit), photoDiscards, (unsigned long)(millis() - tDisc));
+    Serial.printf("[T] init=%lu discards=%lu(x%d) capture=%lu ms jpeg=%u B\n", (unsigned long)(tInit - tT0), (unsigned long)(tDisc - tInit), photoDiscards, (unsigned long)(millis() - tDisc), fb ? (unsigned)fb->len : 0u);
 
     if (!fb) {
         nxo::screenMessage(tft, "ERROR", "CAPTURE ERROR", nullptr, nxo::pal.accent);
@@ -1215,7 +1222,7 @@ void setup() {
     nxo::bootCellsInit(tft);
 
     nxo::bootCheckBegin(tft, nxo::CHK_CAM);
-    bool camOK = initCamera(VF_FMT, VF_SIZE, 12, 2);
+    bool camOK = initCamera(VF_FMT, VF_SIZE, camQuality, 2);
     nxo::bootCheckEnd(tft, nxo::CHK_CAM, camOK);
 
     nxo::bootCheckBegin(tft, nxo::CHK_MEM);
