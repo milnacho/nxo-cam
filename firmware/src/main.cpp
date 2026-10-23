@@ -328,9 +328,31 @@ static bool dbgAnimReq  = false;   // A: plays the capture animation without tak
 static int  photoDiscards = 0;     // frames discarded before the photo: the viewfinder already runs in the photo mode,
                                    // so AE/AWB have converged. D N over serial to test.
 // Sensor JPEG quality (0..63, lower = better), the same for viewfinder and photo: the photo is a
-// viewfinder frame. Ceiling: the driver reserves width*height/5 per frame (157 KB at XGA) and
-// drops those that don't fit. Q N over serial to test.
-static uint8_t camQuality = 12;
+// viewfinder frame and quality doesn't change fps (measured: 5 fps from 12 to 2). Ceiling: the driver
+// reserves width*height/5 per frame (157 KB at XGA) and drops those that don't fit, so
+// fb_get times out after 4 s and the viewfinder crawls. Measured at XGA: 4 weighs x2.2 vs 12 and
+// 3 already x3.3, which with a bright scene (51 KB at 12) exceeds the ceiling. camAdaptQuality raises to
+// CAM_QUALITY_SAFE (x1.5) when frames get close to the ceiling and returns when there's headroom;
+// the thresholds are calibrated for 4 (with a lower Q N over serial it oscillates).
+static uint8_t       camQuality       = 4;
+static const uint8_t CAM_QUALITY_SAFE = 8;
+static uint8_t       camQualityNow    = camQuality;   // the one currently set on the sensor
+static size_t        camFbCap         = 0;            // bytes per frame the driver reserved
+
+// Call with the framebuffer already returned (SCCB outside the DMA window). len=0: the frame
+// didn't fit (fb_get returned null).
+static void camAdaptQuality(size_t len) {
+    if (camQuality >= CAM_QUALITY_SAFE || !camFbCap) return;
+    uint8_t want = camQualityNow;
+    if (len == 0 || len > camFbCap * 7 / 10)                                    want = CAM_QUALITY_SAFE;
+    else if (camQualityNow == CAM_QUALITY_SAFE && len < camFbCap * 3 / 10)      want = camQuality;
+    if (want == camQualityNow) return;
+    sensor_t* s = esp_camera_sensor_get();
+    if (!s) return;
+    s->set_quality(s, want);
+    camQualityNow = want;
+    Serial.printf("[Q] quality %d (frame %u B)\n", want, (unsigned)len);
+}
 static int   dbgLumaFrames = 0;
 static bool  dbgAwb        = true;
 
@@ -400,7 +422,7 @@ static void serialDebugPoll() {
         case 'n': if (s) s->set_lenc(s, v != 0);     break;
         case 'm': if (s) s->set_ae_level(s, constrain(v, -5, 5)); break;
         case 'q': if (s) s->set_wb_mode(s, constrain(v, 0, 4));   break;
-        case 'Q': camQuality = (uint8_t)constrain(v, 0, 63); if (s) s->set_quality(s, camQuality);
+        case 'Q': camQuality = camQualityNow = (uint8_t)constrain(v, 0, 63); if (s) s->set_quality(s, camQuality);
                   Serial.printf("[Q] quality=%d\n", camQuality); break;
         case 'x': { int reg = (int)strtol(line + 1, nullptr, 16);
                     if (s) Serial.printf("[R] %04X = %02X\n", reg, s->get_reg(s, reg, 0xFF)); break; }
@@ -528,6 +550,8 @@ bool initCamera(pixformat_t fmt, framesize_t size, uint8_t quality, uint8_t fbCo
     cfg.grab_mode    = CAMERA_GRAB_LATEST;
     cfg.fb_location  = CAMERA_FB_IN_PSRAM;
     if (esp_camera_init(&cfg) != ESP_OK) return false;
+    camQualityNow = quality;
+    camFbCap = (size_t)resolution[size].width * resolution[size].height / 5;
     delay(200);
 
     sensor_t* s = esp_camera_sensor_get();
@@ -949,7 +973,7 @@ static void leCollect(unsigned long ms) {
             shown = left;
         }
         camera_fb_t* fb = esp_camera_fb_get();
-        if (!fb) { delay(5); continue; }
+        if (!fb) { camAdaptQuality(0); delay(5); continue; }
         if (fb->format == PIXFORMAT_JPEG && fb->len) nxo::stackAddJpeg(_jpeg, fb->buf, fb->len);
         esp_camera_fb_return(fb);
         delay(1);                       // lets the RTOS and the watchdog run
@@ -1022,6 +1046,9 @@ void takePhoto() {
     uint32_t tDisc = millis();
 
     camera_fb_t* fb = esp_camera_fb_get();
+    // frame that didn't fit in the buffer: lower the quality and retry (the one already coming may
+    // still be large, hence two attempts)
+    for (int i = 0; i < 2 && !fb; i++) { camAdaptQuality(0); fb = esp_camera_fb_get(); }
     nxo::capWaitPhase("SHOT");
     Serial.printf("[T] init=%lu discards=%lu(x%d) capture=%lu ms jpeg=%u B\n", (unsigned long)(tInit - tT0), (unsigned long)(tDisc - tInit), photoDiscards, (unsigned long)(millis() - tDisc), fb ? (unsigned)fb->len : 0u);
 
@@ -1630,6 +1657,7 @@ void loop() {
 
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
+        camAdaptQuality(0);
         static int nullCount = 0;
         if (++nullCount >= 10) {
             nullCount = 0;
@@ -1646,8 +1674,10 @@ void loop() {
     uint8_t* px = fb->buf;                             // big-endian RGB565, fw×fh
     int fw = (int)fb->width, fh = (int)fb->height;
     if (fb->format == PIXFORMAT_JPEG) {
+        size_t fbLen = fb->len;
         bool ok = vfDecodeJpeg(fb->buf, fb->len);
         esp_camera_fb_return(fb); fb = nullptr;        // the frame is already copied: the DMA keeps going
+        camAdaptQuality(fbLen);
         if (!ok) return;
         px = (uint8_t*)vfFrame; fw = nxo::SCREEN_W; fh = nxo::SCREEN_H;
     }
