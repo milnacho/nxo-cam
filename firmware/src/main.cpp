@@ -846,9 +846,9 @@ static bool capScalePreview() {
 // Capture animation timings (ms).
 static const int CAP_HOLD_MS = 60, CAP_SCAN_MS = 225, CAP_GAP_MS = 40, CAP_REVEAL_STEP_MS = 15;
 
-// Fills capBuf with the photo in photoBuf. false = couldn't decode.
-static bool capPreviewFromJpeg() {
-    if (!previewDecode(photoBuf, photoLen)) return false;
+// Fills capBuf with the JPEG in buf. false = couldn't decode.
+static bool capPreviewFromJpeg(uint8_t* buf, size_t len) {
+    if (!previewDecode(buf, len)) return false;
     bool ok = capScalePreview();
     free(_pvBuf); _pvBuf = nullptr;
     return ok;
@@ -866,7 +866,7 @@ static void capAnimate() {
 
 // Negative of the real photo, scan and develop. false = couldn't decode (the screen stays black).
 static bool capAnimatePhoto() {
-    bool ok = capPreviewFromJpeg();
+    bool ok = capPreviewFromJpeg(photoBuf, photoLen);
     nxo::capWaitStop();                 // the reticle releases the panel
     if (ok) capAnimate();
     return ok;
@@ -947,7 +947,7 @@ static void finishCapture(nxo::FxImage* fx = nullptr) {
     Serial.printf("[NOTE] %s\n", sdNote);
 
     uint32_t tA = millis();
-    bool shown = fx ? capPreviewFromFx(*fx) : capPreviewFromJpeg();
+    bool shown = fx ? capPreviewFromFx(*fx) : capPreviewFromJpeg(photoBuf, photoLen);
     if (!sdDone) sdDone = xSemaphoreCreateBinary();
     sdFx = fx;
     sdFilename[0] = '\0';
@@ -1158,6 +1158,25 @@ static void handleEditDone() {
     else        server.send(500, "text/plain", "save failed");
 }
 
+// Scans the SD root for PHOTO_NNNN.JPG. Returns the highest number; if
+// have isn't null, marks in it (one bit per number, PHOTO_MAX + 1 bits) the ones that exist.
+static const int PHOTO_MAX = 9999;
+static int sdScanPhotos(uint8_t* have) {
+    int top = 0;
+    File root = SD_MMC.open("/");
+    for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+        int n = 0;
+        if (!f.isDirectory() && (sscanf(f.name(), "/PHOTO_%d.JPG", &n) == 1 || sscanf(f.name(), "PHOTO_%d.JPG", &n) == 1)
+            && n > 0 && n <= PHOTO_MAX) {
+            if (n > top) top = n;
+            if (have) have[n >> 3] |= (uint8_t)(1 << (n & 7));
+        }
+        f.close();
+    }
+    root.close();
+    return top;
+}
+
 // ─── Web gallery ─────────────────────────────────────────────────────────────
 // The page (nxo_gallery_page.h) is static; the list comes from /api/photos.
 
@@ -1282,20 +1301,7 @@ void setup() {
     nxo::bootCheckBegin(tft, nxo::CHK_SD);
     SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN);
     sdOK = SD_MMC.begin("/sdcard", true);
-    if (sdOK) {
-        File root = SD_MMC.open("/");
-        File f = root.openNextFile();
-        while (f) {
-            if (!f.isDirectory()) {
-                const char* name = f.name();
-                int n = 0;
-                if (sscanf(name, "/PHOTO_%d.JPG", &n) == 1 || sscanf(name, "PHOTO_%d.JPG", &n) == 1)
-                    if (n > photoCount) photoCount = n;
-            }
-            f = root.openNextFile();
-        }
-        root.close();
-    }
+    if (sdOK) photoCount = sdScanPhotos(nullptr);
     nxo::bootCheckEnd(tft, nxo::CHK_SD, sdOK);
 
     // The radio starts off: the camera's own network is turned on from the WIFI menu.
