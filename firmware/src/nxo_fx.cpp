@@ -16,7 +16,7 @@
 
 namespace nxo {
 
-const char* const SORT_NAMES[SORT_MODES] = { "OFF", "H", "V", "ALT" };
+const char* const SORT_NAMES[SORT_MODES] = { "OFF", "H", "V", "ALT", "EXP" };
 
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
 static inline int luma(const uint8_t* p) { return (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8; }
@@ -175,6 +175,143 @@ static void pixelSort(uint8_t* rgb, int w, int h, float gf, bool vertical, uint8
     }
 }
 
+// ── pixel sort experimental (SORT_EXP) ───────────────────────────────────────
+// Test bench for trying approaches without touching H/V/ALT. Today: mask = adaptive luma band
+// (percentiles of the photo itself, even coverage at any exposure) ∩ areas without
+// strong edges (streaks start at contours), cleaned with opening and closing so
+// that noise doesn't fray it. Spans are cut to a random length, but neighboring
+// lines share the cuts: this yields blocks instead of 1 px stripes.
+// Runs before color: saturation clips whole areas and empties the band.
+enum { OP_MEAN, OP_MIN, OP_MAX };
+
+static void pass1d(uint8_t* p, int n, size_t stride, int r, int op, uint8_t* line) {
+    for (int i = 0; i < n; i++) line[i] = p[i * stride];
+    for (int i = 0; i < n; i++) {
+        int a = i - r < 0 ? 0 : i - r, b = i + r >= n ? n - 1 : i + r;
+        int v = op == OP_MIN ? 255 : 0;
+        for (int j = a; j <= b; j++) {
+            int x = line[j];
+            if (op == OP_MEAN) v += x;
+            else if (op == OP_MIN ? x < v : x > v) v = x;
+        }
+        p[i * stride] = (uint8_t)(op == OP_MEAN ? v / (b - a + 1) : v);
+    }
+}
+
+// Separable box filter. across/along are radii relative to the sort direction.
+static void filter2d(uint8_t* p, int w, int h, bool vertical, int across, int along, int op, uint8_t* line) {
+    const int rx = vertical ? across : along, ry = vertical ? along : across;
+    if (rx) for (int y = 0; y < h; y++) pass1d(p + (size_t)y * w, w, 1, rx, op, line);
+    FX_YIELD();
+    if (ry) for (int x = 0; x < w; x++) pass1d(p + x, h, (size_t)w, ry, op, line);
+    FX_YIELD();
+}
+
+static void openMask(uint8_t* m, int w, int h, bool v, int across, int along, uint8_t* line) {
+    filter2d(m, w, h, v, across, along, OP_MIN, line);
+    filter2d(m, w, h, v, across, along, OP_MAX, line);
+}
+
+static void closeMask(uint8_t* m, int w, int h, bool v, int across, int along, uint8_t* line) {
+    filter2d(m, w, h, v, across, along, OP_MAX, line);
+    filter2d(m, w, h, v, across, along, OP_MIN, line);
+}
+
+static int percentile(const uint32_t* hist, size_t n, float q) {
+    size_t target = (size_t)(q * n), acc = 0;
+    for (int v = 0; v < 256; v++) if ((acc += hist[v]) > target) return v;
+    return 255;
+}
+
+static uint32_t xorshift(uint32_t& s) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+static int rndRange(uint32_t& s, int a, int b) { return a + (int)(xorshift(s) % (uint32_t)(b - a)); }
+
+// Nearly uniform spans (sky, wall) are not sorted: they would only move noise and a few
+// stray dark pixels would end up as specks at the tip of the streak.
+static void sortSpanIfVaried(uint8_t* line, const uint8_t* key, uint8_t* out, int a, int b) {
+    const int MIN_RANGE = 20;
+    uint32_t hist[256]; memset(hist, 0, sizeof(hist));
+    for (int j = a; j < b; j++) hist[key[j]]++;
+    if (percentile(hist, b - a, 0.9f) - percentile(hist, b - a, 0.1f) >= MIN_RANGE) sortSpan(line, key, out, a, b);
+}
+
+static void sortExp(uint8_t* rgb, int w, int h, float gf, bool vertical, uint8_t* tmp) {
+    const int MIN_LEN = 12, CAP_LO = 48, CAP_HI = 220, BAND_LO = 3, BAND_HI = 12, MAX_CUTS = 24;
+    const size_t N = (size_t)w * h;
+    uint8_t* Y = (uint8_t*)malloc(N * 4);              // luma | work | mask | no-edges
+    if (!Y) return;
+    uint8_t* S = Y + N; uint8_t* M = S + N; uint8_t* E = M + N;
+    const int L = vertical ? h : w;
+    const int lines = vertical ? w : h;
+    uint8_t* line = tmp;                    // L*3
+    uint8_t* out  = tmp + (size_t)L * 3;    // L*3
+    uint8_t* key  = out + (size_t)L * 3;    // L; also pass1d's buffer (≥ max(w,h))
+
+    uint32_t seed = 0x9E3779B9u;            // content seed: the same photo gives the same sort
+    for (size_t i = 0; i < N; i++) { Y[i] = (uint8_t)luma(rgb + i * 3); seed = seed * 31 + Y[i]; }
+    if (!seed) seed = 1;
+
+    // band: percentiles 30..85 in LOW, 12..92 in HIGH
+    memcpy(S, Y, N);
+    filter2d(S, w, h, vertical, 3, 1, OP_MEAN, key);
+    uint32_t hist[256]; memset(hist, 0, sizeof(hist));
+    for (size_t i = 0; i < N; i++) hist[S[i]]++;
+    const int lo = percentile(hist, N, 0.30f - gf * 0.20f), hi = percentile(hist, N, 0.85f + gf * 0.08f);
+    for (size_t i = 0; i < N; i++) M[i] = S[i] >= lo && S[i] <= hi;
+    openMask(M, w, h, vertical, 1, 3, key);
+    closeMask(M, w, h, vertical, 1, 3, key);
+
+    // edges: Sobel on the smoothed luma; the threshold rises with gf but strong ones always cut
+    memcpy(S, Y, N);
+    filter2d(S, w, h, false, 2, 2, OP_MEAN, key);
+    const int t4 = (int)((25.0f + gf * 45.0f) * 4.0f), t2 = t4 * t4;
+    for (int y = 0; y < h; y++) {
+        const uint8_t* r0 = S + (size_t)(y > 0 ? y - 1 : 0) * w;
+        const uint8_t* r1 = S + (size_t)y * w;
+        const uint8_t* r2 = S + (size_t)(y < h - 1 ? y + 1 : y) * w;
+        for (int x = 0; x < w; x++) {
+            int xl = x > 0 ? x - 1 : 0, xr = x < w - 1 ? x + 1 : x;
+            int gx = (r0[xr] + 2 * r1[xr] + r2[xr]) - (r0[xl] + 2 * r1[xl] + r2[xl]);
+            int gy = (r2[xl] + 2 * r2[x] + r2[xr]) - (r0[xl] + 2 * r0[x] + r0[xr]);
+            E[(size_t)y * w + x] = gx * gx + gy * gy < t2;
+        }
+        if ((y & 63) == 63) FX_YIELD();
+    }
+    openMask(E, w, h, vertical, 1, 2, key);
+    for (size_t i = 0; i < N; i++) M[i] &= E[i];
+
+    for (int n = 0; n < lines; ) {
+        const int nb = rndRange(seed, BAND_LO, BAND_HI);
+        int cuts[MAX_CUTS], nc = 0;
+        for (int c = -rndRange(seed, 0, CAP_HI); nc < MAX_CUTS; ) {
+            c += rndRange(seed, CAP_LO, CAP_HI);
+            if (c >= L) break;
+            if (c > 0) cuts[nc++] = c;
+        }
+        for (int j = n; j < n + nb && j < lines; j++) {
+            const size_t base = vertical ? (size_t)j : (size_t)j * w, step = vertical ? (size_t)w : 1;
+            for (int i = 0; i < L; i++) {
+                memcpy(line + i * 3, rgb + (base + i * step) * 3, 3);
+                key[i] = Y[base + i * step];
+            }
+            int i = 0;
+            while (i < L) {
+                if (!M[base + i * step]) { i++; continue; }
+                int a = i;
+                while (i < L && M[base + i * step]) i++;
+                const int b = i;
+                for (int k = 0; k < nc; k++)
+                    if (cuts[k] - a >= MIN_LEN && b - cuts[k] >= MIN_LEN) { sortSpanIfVaried(line, key, out, a, cuts[k]); a = cuts[k]; }
+                if (b - a >= MIN_LEN) sortSpanIfVaried(line, key, out, a, b);
+            }
+            for (int i = 0; i < L; i++) memcpy(rgb + (base + i * step) * 3, line + i * 3, 3);
+        }
+        n += nb;
+        FX_YIELD();
+    }
+    free(Y);
+}
+
 // ── 8-bit: per-block average + posterization ─────────────────────────────────
 static void eightBit(uint8_t* rgb, int w, int h, float gf) {
     const int bsz = 3 + (int)(gf * 5.0f);          // 3..8 px at half resolution
@@ -206,12 +343,13 @@ void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool s
     // Chromatic aberration goes LAST: before the sort it scrambled it inside each streak and the
     // 8-bit averaged it within the block; this way the red/cyan edges stay on top, like
     // in the references (also over the streaks).
+    const int L = w > h ? w : h;
+    // line + out (3 bytes each) + key: only the sorts and chromaAb use it
+    uint8_t* tmp = (s.chroma || s.sort != SORT_OFF) ? (uint8_t*)malloc((size_t)L * 7) : nullptr;
+    if (tmp && s.sort == SORT_EXP) sortExp(rgb, w, h, gf, sortVertical, tmp);
     if (s.sat && !s.noir) { blackPoint(rgb, w, h); grayWorld(rgb, w, h); }
     grade(rgb, w, h, s, gf);
-    const int L = w > h ? w : h;
-    // line + out (3 bytes each) + key: only pixelSort and chromaAb use it
-    uint8_t* tmp = (s.chroma || s.sort != SORT_OFF) ? (uint8_t*)malloc((size_t)L * 7) : nullptr;
-    if (tmp && s.sort != SORT_OFF) pixelSort(rgb, w, h, gf, sortVertical, tmp);
+    if (tmp && s.sort != SORT_OFF && s.sort != SORT_EXP) pixelSort(rgb, w, h, gf, sortVertical, tmp);
     if (s.eight) eightBit(rgb, w, h, gf);
     if (tmp && s.chroma) chromaAb(rgb, w, h, gf, tmp);
     free(tmp);
@@ -279,7 +417,7 @@ bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s
     g_dec = nullptr;
 
     static uint32_t shot = 0; shot++;
-    bool vertical = (s.sort == SORT_V) || (s.sort == SORT_ALT && (shot & 1));
+    bool vertical = (s.sort == SORT_V) || (s.sort == SORT_EXP) || (s.sort == SORT_ALT && (shot & 1));
     uint32_t t0 = millis();
     fxProcess(rgb, w, h, s, gf, vertical);
     out = { rgb, w, h, fullW, fullH, s, gf, vertical, t0, millis() - t0 };
