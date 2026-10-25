@@ -146,7 +146,7 @@ static void blLoad() {
 }
 bool sdOK   = false;
 
-enum AppState { STATE_VF, STATE_MENU, STATE_FOCUS };   // MENU = dial moves the tab, FOCUS = dial acts on the panel
+enum AppState { STATE_VF, STATE_MENU, STATE_FOCUS, STATE_VIEW };   // MENU = dial moves the tab, FOCUS = dial acts on the panel, VIEW = photo viewer
 
 // The photo look (nxo_fx.h). Default: pixel sort alternating H/V,
 // chromatic aberration and saturation. Saved to NVS on every menu change.
@@ -1491,12 +1491,70 @@ static const char* wifiShort() {
 }
 
 static void goVF()        { appState = STATE_VF; vfNeedsClear = true; }
+
+// ─── Photo viewer (GALLERY → VIEW PHOTOS) ───────────────────────────────────
+// Starts at the last photo and the dial goes through the earlier ones. View only: no editing or deleting.
+static uint8_t* viewHave = nullptr;    // sdScanPhotos bitmap
+static int viewTop = 0, viewCur = 0;
+
+static bool viewExists(int n) { return n >= 1 && n <= viewTop && (viewHave[n >> 3] & (1 << (n & 7))); }
+
+static void viewShow() {
+    const int W = nxo::SCREEN_W, H = nxo::SCREEN_H;
+    char name[24]; snprintf(name, sizeof(name), "/PHOTO_%04d.JPG", viewCur);
+    bool ok = false;
+    File f = SD_MMC.open(name, FILE_READ);
+    if (f) {
+        size_t len = f.size();
+        uint8_t* buf = (uint8_t*)ps_malloc(len);
+        if (buf && f.read(buf, len) == len) ok = capPreviewFromJpeg(buf, len);
+        free(buf);
+        f.close();
+    }
+    if (ok) {
+        tft.startWrite();
+        tft.setAddrWindow(0, 0, W, H);
+        tft.writePixels(capBuf, W * H, true, true);
+        tft.endWrite();
+    } else {
+        tft.fillScreen(nxo::pal.blk);
+        nxo::textCentered(tft, "READ ERROR", 0, H / 2 - nxo::U(8), W, nxo::TS(2), nxo::pal.accent);
+    }
+    int idx = 0, total = 0;
+    for (int n = 1; n <= viewTop; n++) if (viewExists(n)) { total++; if (n <= viewCur) idx++; }
+    char lbl[24]; snprintf(lbl, sizeof(lbl), "%04d  %d/%d", viewCur, idx, total);
+    tft.fillRect(0, 0, nxo::U(12) + (int)strlen(lbl) * 6 + nxo::U(4), nxo::U(18), nxo::pal.blk);
+    nxo::textAt(tft, lbl, nxo::U(8), nxo::U(5), 1, nxo::pal.main);
+}
+
+static void viewOpen() {
+    const int bytes = PHOTO_MAX / 8 + 1;
+    if (!viewHave) viewHave = (uint8_t*)ps_malloc(bytes);
+    appState = STATE_VIEW;
+    if (viewHave) { memset(viewHave, 0, bytes); viewTop = sdOK ? sdScanPhotos(viewHave) : 0; }
+    viewCur = viewHave ? viewTop : 0;
+    if (!viewCur) { nxo::screenMessage(tft, "GALLERY", "NO PHOTOS", nullptr, nxo::pal.main); return; }
+    viewShow();
+}
+
+// dir > 0 = older. Skips missing numbers (deleted photos); stays put at the ends.
+static void viewTurn(int dir) {
+    if (!viewCur) return;
+    int n = viewCur;
+    for (int steps = dir < 0 ? -dir : dir; steps > 0; steps--) {
+        int m = n;
+        do m += dir > 0 ? -1 : 1; while (m >= 1 && m <= viewTop && !viewExists(m));
+        if (!viewExists(m)) break;
+        n = m;
+    }
+    if (n != viewCur) { viewCur = n; viewShow(); }
+}
 static void redrawPanel() { syncModel(); nxo::menuDrawPanel(tft, mm, menuTab, appState == STATE_FOCUS); }
 static void openMenu()    { appState = STATE_MENU; syncModel(); nxo::menuDrawAll(tft, mm, menuTab, false); }
 
 static void leaveFocus() {
     appState = STATE_MENU;
-    if (menuTab == nxo::T_FX || menuTab == nxo::T_SET) redrawPanel();   // turns the cursor off
+    if (menuTab == nxo::T_FX || menuTab == nxo::T_SET || menuTab == nxo::T_GAL) redrawPanel();   // turns the cursor off
     else nxo::menuDrawFocus(tft, menuTab, false);
 }
 
@@ -1523,6 +1581,10 @@ static void menuTurn(int dir) {
             menuDrawFxRows(tft, mm, p, true);
             break;
         }
+        case T_GAL:
+            mm.galSel ^= 1;
+            menuDrawGalRows(tft, mm, true);
+            break;
         default: break;
     }
 }
@@ -1530,12 +1592,9 @@ static void menuTurn(int dir) {
 // Short click (encoder or shutter button)
 static void menuClick() {
     using namespace nxo;
+    if (appState == STATE_VIEW) return;
     if (appState == STATE_MENU) {
         if (menuTab == T_EXIT) { goVF(); return; }
-        if (menuTab == T_GAL) {         // own screen: returns to the viewfinder with the network on
-            startAp(); showApQr(); goVF();
-            return;
-        }
         appState = STATE_FOCUS;
         redrawPanel();
         return;
@@ -1555,13 +1614,19 @@ static void menuClick() {
             fxSave();
             syncModel(); menuDrawFxRows(tft, mm, mm.fxSel, true);
             break;
+        case T_GAL:
+            if (mm.galSel == 0) viewOpen();
+            else { startAp(); showApQr(); goVF(); }   // own screen: returns to the viewfinder with the network on
+            break;
         default: break;
     }
 }
 
 // Long click: one level back. Does nothing in the viewfinder.
 static void menuLong() {
-    if (appState == STATE_FOCUS) leaveFocus(); else if (appState == STATE_MENU) goVF();
+    if (appState == STATE_FOCUS) leaveFocus();
+    else if (appState == STATE_MENU) goVF();
+    else if (appState == STATE_VIEW) openMenu();
 }
 
 // ─── Encoder push button: short confirms, long goes back ────────────────────
@@ -1610,6 +1675,12 @@ void handleButton() {
 
 void handleMenuInput() {
     static unsigned long lastMove = 0;
+    if (appState == STATE_VIEW) {        // loading a photo takes a while: steps that arrive in the meantime are added up
+        int sum = 0;
+        for (int d = encStep(); d; d = encStep()) sum += d;
+        if (sum) viewTurn(-sum);
+        return;
+    }
     if (millis() - lastMove < 30) return;
     int d = encStep();
     if (d) { menuTurn(-d); lastMove = millis(); }

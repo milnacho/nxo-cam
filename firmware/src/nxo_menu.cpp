@@ -128,6 +128,11 @@ static void drawGalStatus(Adafruit_GFX& g, const MenuModel& m) {
     textRight(g, m.wifiStatus, px() + pw() - U(10), py() + U(8), 1, pal.mid);
 }
 
+void menuDrawGalRows(Adafruit_GFX& g, const MenuModel& m, bool focus) {
+    drawListRow(g, 0, rowW() - U(8), "VIEW PHOTOS", "", false, focus && m.galSel == 0);
+    drawListRow(g, 1, rowW() - U(8), "WIFI", "QR", false, focus && m.galSel == 1);
+}
+
 // ── panel ──
 void menuDrawFocus(Adafruit_GFX& g, uint8_t tab, bool focus) { cellOutline(g, px(), py(), pw(), ph(), panelColor(tab, focus)); }
 
@@ -146,8 +151,7 @@ void menuDrawPanel(Adafruit_GFX& g, const MenuModel& m, uint8_t tab, bool focus)
         case T_GAL:
             drawName(g, tab);
             drawGalStatus(g, m);
-            cellOutline(g, px() + U(48), py() + U(62), U(200), U(44), pal.main);
-            textCentered(g, "SHOW QR", px(), py() + U(76), pw(), textFit("SHOW QR", U(200) - U(12), TS(2)), pal.main);
+            menuDrawGalRows(g, m, focus);
             break;
         default:
             cellOutline(g, px() + U(48), py() + U(62), U(200), U(44), pal.main);

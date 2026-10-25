@@ -27,6 +27,7 @@ struct MenuModel {
     const char* wifiStatus = "OFFLINE";   // network status in the GALLERY panel (AP MODE / OFFLINE)
     uint8_t     fxSel = 0, setSel = 0;    // cursors
     uint8_t     fxTop = 0;                // first visible FX row (window of FX_VIS rows)
+    uint8_t     galSel = 0;               // GALLERY: 0 = VIEW PHOTOS, 1 = WIFI QR
 };
 
 // full menu screen (header + tabs + panel)
@@ -40,6 +41,7 @@ void menuDrawFocus(Adafruit_GFX& g, uint8_t tab, bool focus);
 // moves the window if the cursor left it (that's why the model is not const)
 void menuDrawFxRows(Adafruit_GFX& g, MenuModel& m, uint8_t prevSel, bool focus);
 void menuDrawSetRows(Adafruit_GFX& g, const MenuModel& m, uint8_t prevSel, bool focus);
+void menuDrawGalRows(Adafruit_GFX& g, const MenuModel& m, bool focus);
 
 // ── viewfinder ──
 int  vfVisibleH();                  // visible image rows; the status line goes below
