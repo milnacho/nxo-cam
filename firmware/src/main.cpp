@@ -721,7 +721,9 @@ void setupWebServer() {
 
 // ─── SD ──────────────────────────────────────────────────────────────────────
 
-bool saveToSD(const uint8_t* buf, size_t len, char* nameOut) {
+// note goes in as a COM segment (FF FE) right after the SOI: any JPEG reader
+// ignores it and exiftool / PIL show it.
+bool saveToSD(const uint8_t* buf, size_t len, char* nameOut, const char* note = nullptr) {
     if (!sdOK) return false;
     do {
         photoCount++;
@@ -729,7 +731,16 @@ bool saveToSD(const uint8_t* buf, size_t len, char* nameOut) {
     } while (SD_MMC.exists(nameOut) && photoCount < 9999);
     File f = SD_MMC.open(nameOut, FILE_WRITE);
     if (!f) return false;
-    f.write(buf, len);
+    size_t noteLen = note ? strlen(note) : 0;
+    if (noteLen && len > 2 && buf[0] == 0xFF && buf[1] == 0xD8) {
+        const uint8_t com[4] = { 0xFF, 0xFE, (uint8_t)((noteLen + 2) >> 8), (uint8_t)(noteLen + 2) };
+        f.write(buf, 2);
+        f.write(com, 4);
+        f.write((const uint8_t*)note, noteLen);
+        f.write(buf + 2, len - 2);
+    } else {
+        f.write(buf, len);
+    }
     f.close();
     return true;
 }
@@ -899,12 +910,13 @@ static bool capPreviewFromFx(const nxo::FxImage& img) {
 // While it runs, photoBuf belongs only to this task.
 static nxo::FxImage*     sdFx;
 static char              sdFilename[32];
+static char              sdNote[160];
 static bool              sdSaved;
 static SemaphoreHandle_t sdDone;
 
 static void storePhoto() {
     if (sdFx) { nxo::fxEncode(*sdFx, &photoBuf, &photoLen); sdFx = nullptr; }
-    sdSaved = saveToSD(photoBuf, photoLen, sdFilename);
+    sdSaved = saveToSD(photoBuf, photoLen, sdFilename, sdNote);
 }
 
 static void storeTask(void*) {
@@ -922,6 +934,18 @@ static void finishCapture(nxo::FxImage* fx = nullptr) {
     // Taking a photo counts as activity: long exposure can take
     // longer than the dim timeout and would come back with the screen already off.
     blNoteActivity();
+
+    // What settings the photo was taken with, to compare later. Null fx with effects on = the look failed.
+    static const char* SORT_NAME[] = { "OFF", "H", "V", "ALT" };
+    static const char* LEVEL_NAME[] = { "AUTO", "LOW", "MED", "HIGH" };
+    const nxo::FxSettings& s = fx ? fx->s : ::fx;
+    int n = fx ? snprintf(sdNote, sizeof(sdNote), "NXO fx sort=%s%s chroma=%d sat=%d 8bit=%d noir=%d inv=%d lvl=%s gf=%.2f",
+                          SORT_NAME[s.sort], s.sort == nxo::SORT_ALT ? (fx->vertical ? ":V" : ":H") : "",
+                          s.chroma, s.sat, s.eight, s.noir, s.invert, LEVEL_NAME[s.level & 3], fx->gf)
+               : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() ? "FAIL" : "OFF");
+    snprintf(sdNote + n, sizeof(sdNote) - n, " aec=%d gain=%d ev=%d q=%d le=%d",
+             vfAecValue, vfAgcGain, evComp, camQualityNow, leSeconds);
+    Serial.printf("[NOTE] %s\n", sdNote);
 
     uint32_t tA = millis();
     bool shown = fx ? capPreviewFromFx(*fx) : capPreviewFromJpeg();
