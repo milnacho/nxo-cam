@@ -936,11 +936,10 @@ static void finishCapture(nxo::FxImage* fx = nullptr) {
     blNoteActivity();
 
     // What settings the photo was taken with, to compare later. Null fx with effects on = the look failed.
-    static const char* SORT_NAME[] = { "OFF", "H", "V", "ALT" };
     static const char* LEVEL_NAME[] = { "AUTO", "LOW", "MED", "HIGH" };
     const nxo::FxSettings& s = fx ? fx->s : ::fx;
     int n = fx ? snprintf(sdNote, sizeof(sdNote), "NXO fx sort=%s%s chroma=%d sat=%d 8bit=%d noir=%d inv=%d lvl=%s gf=%.2f",
-                          SORT_NAME[s.sort], s.sort == nxo::SORT_ALT ? (fx->vertical ? ":V" : ":H") : "",
+                          nxo::SORT_NAMES[s.sort], s.sort == nxo::SORT_ALT ? (fx->vertical ? ":V" : ":H") : "",
                           s.chroma, s.sat, s.eight, s.noir, s.invert, LEVEL_NAME[s.level & 3], fx->gf)
                : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() ? "FAIL" : "OFF");
     snprintf(sdNote + n, sizeof(sdNote) - n, " aec=%d gain=%d ev=%d q=%d le=%d",

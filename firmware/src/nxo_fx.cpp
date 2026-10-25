@@ -16,6 +16,8 @@
 
 namespace nxo {
 
+const char* const SORT_NAMES[SORT_MODES] = { "OFF", "H", "V", "ALT" };
+
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
 static inline int luma(const uint8_t* p) { return (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8; }
 
@@ -126,6 +128,17 @@ static void chromaAb(uint8_t* rgb, int w, int h, float gf, uint8_t* tmp) {
 // ── pixel sort: contiguous spans with luma within [lo,hi], sorted by luma ──
 // Counting sort per span (256 buckets): linear, no qsort. The line is gathered into a
 // contiguous buffer so rows and columns share the same code.
+static void sortSpan(uint8_t* line, const uint8_t* key, uint8_t* out, int a, int b) {
+    int hist[257]; memset(hist, 0, sizeof(hist));
+    for (int j = a; j < b; j++) hist[key[j] + 1]++;
+    for (int j = 1; j <= 256; j++) hist[j] += hist[j - 1];
+    for (int j = a; j < b; j++) {
+        int dst = hist[key[j]]++;
+        memcpy(out + dst * 3, line + j * 3, 3);
+    }
+    memcpy(line + a * 3, out, (size_t)(b - a) * 3);
+}
+
 static void sortLine(uint8_t* line, uint8_t* key, uint8_t* out, int L, int lo, int hi) {
     for (int i = 0; i < L; i++) key[i] = (uint8_t)luma(line + i * 3);
     int i = 0;
@@ -133,16 +146,7 @@ static void sortLine(uint8_t* line, uint8_t* key, uint8_t* out, int L, int lo, i
         if (key[i] < lo || key[i] > hi) { i++; continue; }
         int a = i;
         while (i < L && key[i] >= lo && key[i] <= hi) i++;
-        int n = i - a;
-        if (n < 4) continue;
-        int hist[257]; memset(hist, 0, sizeof(hist));
-        for (int j = a; j < i; j++) hist[key[j] + 1]++;
-        for (int j = 1; j <= 256; j++) hist[j] += hist[j - 1];
-        for (int j = a; j < i; j++) {
-            int dst = hist[key[j]]++;
-            memcpy(out + dst * 3, line + j * 3, 3);
-        }
-        memcpy(line + a * 3, out, (size_t)n * 3);
+        if (i - a >= 4) sortSpan(line, key, out, a, i);
     }
 }
 

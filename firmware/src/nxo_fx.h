@@ -17,6 +17,7 @@ class JPEGDEC;
 namespace nxo {
 
 enum SortMode : uint8_t { SORT_OFF = 0, SORT_H, SORT_V, SORT_ALT, SORT_MODES };
+extern const char* const SORT_NAMES[SORT_MODES];   // values of the PIXEL SORT row and of the log
 
 struct FxSettings {
     uint8_t sort   = SORT_H;     // H is the most frequent in the references (the V ones are photos taken sideways)

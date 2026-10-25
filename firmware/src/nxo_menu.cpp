@@ -1,5 +1,6 @@
 #include "nxo_menu.h"
 #include "nxo_ui.h"
+#include "nxo_fx.h"
 #include <Arduino.h>
 #include <string.h>
 #include <stdio.h>
@@ -8,7 +9,6 @@ namespace nxo {
 
 const char* SECS[4]         = { "OFF", "3S", "5S", "10S" };
 const char* FX_NAMES[FX_N]  = { "PIXEL SORT", "CHROMA AB", "SATURATE", "8-BIT", "NOIR", "INVERT" };
-const char* FX_SORT[4]      = { "OFF", "H", "V", "ALT" };
 const char* FX_LEVELS[4]    = { "AUTO", "LOW", "MED", "HIGH" };
 
 static const char* LABEL[N_TABS]  = { "EFFECTS", "SETTINGS", "GALLERY", "EXIT" };
@@ -88,7 +88,7 @@ static void drawFxRow(Adafruit_GFX& g, const MenuModel& m, int i, bool focus) {
     if (slot < 0 || slot >= FX_VIS) return;
     bool on = (i < FX_N) && m.fx[i] != 0;
     const char* name = (i < FX_N) ? FX_NAMES[i] : "INTENSITY";
-    const char* val  = (i >= FX_N) ? FX_LEVELS[m.fxLevel] : (i == 0 ? FX_SORT[m.fx[0] & 3] : (on ? "ON" : "OFF"));
+    const char* val  = (i >= FX_N) ? FX_LEVELS[m.fxLevel] : (i == 0 ? SORT_NAMES[m.fx[0] % SORT_MODES] : (on ? "ON" : "OFF"));
     drawListRow(g, slot, rowW() - U(8), name, val, on, focus && (i == m.fxSel));
 }
 

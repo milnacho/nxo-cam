@@ -17,12 +17,11 @@ constexpr int SET_N   = 3;          // LONG EXP, TIMER, BRIGHTNESS
 
 extern const char* SECS[4];         // OFF 3S 5S 10S
 extern const char* FX_NAMES[FX_N];
-extern const char* FX_SORT[4];      // OFF H V ALT (values of the PIXEL SORT row)
 extern const char* FX_LEVELS[4];    // AUTO LOW MED HIGH
 
 struct MenuModel {
     uint8_t     expIdx = 0, tmrIdx = 0;   // index into SECS
-    uint8_t     fx[FX_N] = { 1, 1, 1, 0, 0, 0 };   // 0 = OFF; row 0 (PIXEL SORT) uses FX_SORT
+    uint8_t     fx[FX_N] = { 1, 1, 1, 0, 0, 0 };   // 0 = OFF; row 0 (PIXEL SORT) uses SORT_NAMES
     uint8_t     fxLevel = 0;
     uint8_t     bright = 180;             // 0..255
     const char* wifiStatus = "OFFLINE";   // network status in the GALLERY panel (AP MODE / OFFLINE)
