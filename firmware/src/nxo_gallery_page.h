@@ -1,5 +1,6 @@
 // nxo_gallery_page.h — web gallery. The page is static and requests the list from /api/photos
-// (JSON); the camera doesn't build HTML per photo. Full-screen viewer with swipe.
+// (JSON); the camera doesn't build HTML per photo. Full-screen viewer with swipe or arrows,
+// with edit, rotate (POST /api/rotate) and delete (POST /api/delete) with undo.
 #pragma once
 #include <pgmspace.h>
 
@@ -14,32 +15,50 @@ header{text-align:center;border-bottom:1px solid var(--d);padding-bottom:8px;mar
 h1{color:var(--m);font-size:15px;letter-spacing:3px;font-weight:normal}
 #count{color:var(--t);font-size:10px;margin-top:3px}
 .note{color:var(--m);border:1px solid var(--d);background:#1a0c03;padding:8px;margin-bottom:10px;text-align:center;font-size:11px}
-#grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
 .card{background:#111;border:1px solid var(--d);border-radius:4px;overflow:hidden}
 .card.ram{grid-column:1/-1}
-.card img{display:block;width:100%;height:110px;object-fit:cover;cursor:pointer}
-.card.ram img{height:160px}
+.card img{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#000;cursor:pointer}
+.card.ram img{max-height:50vh}
 .bar{display:flex;border-top:1px solid var(--d)}
 .bar a{width:36px;padding:6px 0;text-align:center;font-size:15px;line-height:1;color:var(--m);text-decoration:none;cursor:pointer}
 .bar a:active{background:var(--d)}
 .bar .del{margin-left:auto;color:var(--y)}
 .empty{grid-column:1/-1;text-align:center;color:var(--t);padding:30px 0}
-#view{display:none;position:fixed;inset:0;background:#000;z-index:9;align-items:center;justify-content:center}
+#view{display:none;position:fixed;inset:0;background:#000;z-index:9;flex-direction:column}
 #view.on{display:flex}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
 #view img{max-width:100%;max-height:100%;object-fit:contain;-webkit-touch-callout:default}
 #pos{position:fixed;top:16px;left:12px;color:var(--m);font-size:11px}
 #close{position:fixed;top:6px;right:8px;color:var(--m);font-size:22px;padding:8px;cursor:pointer}
-#hold{position:fixed;bottom:14px;left:0;right:0;text-align:center;color:var(--t);font-size:11px}
+#tools{display:flex;justify-content:center;gap:6px;padding:8px 10px 12px;border-top:1px solid var(--d)}
+#tools b{border:1px solid var(--d);color:var(--m);padding:7px 14px;font-weight:normal;cursor:pointer;user-select:none}
+#tools b:active{background:var(--d)}
+#tools .del{color:var(--y)}
+#hold{color:var(--t);font-size:11px;text-align:center;padding-top:8px}
+@media (hover:hover){#hold{display:none}}
+#toast{position:fixed;left:50%;bottom:70px;transform:translateX(-50%);background:#1a0c03;border:1px solid var(--m);color:var(--m);padding:8px 12px;z-index:10;display:none;gap:14px;align-items:center}
+#toast.on{display:flex}
+#toast b{color:var(--y);font-weight:normal;cursor:pointer}
 </style></head><body>
 <header><h1>GALLERY</h1><div id="count"></div></header>
 <div class="note" id="portal" hidden>To save photos, close this window and open <b>192.168.4.1/gallery</b> in your browser</div>
 <div id="grid"></div>
-<div id="view"><span id="pos"></span><span id="close">&#10005;</span><img id="big" alt=""><span id="hold">HOLD THE PHOTO TO SAVE OR SHARE</span></div>
+<div id="view"><span id="pos"></span><span id="close">&#10005;</span>
+ <div id="hold">HOLD THE PHOTO TO SAVE OR SHARE</div>
+ <div id="stage"><img id="big" alt=""></div>
+ <div id="tools"><b id="tEdit">&#9998; EDIT</b><b id="tRot">&#8635; ROTATE</b><b id="tDel" class="del">&#10005; DELETE</b></div>
+</div>
+<div id="toast"><span id="toastMsg"></span><b id="undo">UNDO</b></div>
 <script>
 const $=s=>document.querySelector(s);
 if(new URLSearchParams(location.search).has('portal')) $('#portal').hidden=false;
 
-let shots=[], at=0, x0=null;
+let shots=[], at=0, x0=null, total=0;
+const ver={};                                   // name -> version, to bypass the cache after rotating
+const UNDO_MS=4000;
+const isSd=src=>src.startsWith('/sd/'), nameOf=src=>src.slice(4);
+const url=src=>ver[src]?src+'?v='+ver[src]:src;
 
 function card(src,label,edit,removable){
   return `<div class="card${removable?'':' ram'}" data-src="${src}">`+
@@ -49,22 +68,28 @@ function card(src,label,edit,removable){
     (removable?`<a class="del" data-act="del" aria-label="delete">&#10005;</a>`:'')+
     `</div></div>`;
 }
+const editUrl=src=>isSd(src)?'/editor?file='+encodeURIComponent(nameOf(src)):'/editor?ram=1';
+function setCount(){ $('#count').textContent=total+' photos on SD'; }
 
 async function load(){
   let list;
   try{ list=await (await fetch('/api/photos')).json(); }
   catch(_){ $('#grid').innerHTML='<div class="empty">CAMERA NOT RESPONDING</div>'; return; }
-  $('#count').textContent=list.sd?list.photos.length+' photos on SD':'no SD card';
+  total=list.photos.length;
+  if(list.sd) setCount(); else $('#count').textContent='no SD card';
   let html=list.ram?card('/photo','last photo','/editor?ram=1',false):'';
-  html+=list.photos.map(n=>card('/sd/'+n,n,'/editor?file='+encodeURIComponent(n),true)).join('');
+  html+=list.photos.map(n=>card('/sd/'+n,n,editUrl('/sd/'+n),true)).join('');
   $('#grid').innerHTML=html||'<div class="empty">NO PHOTOS YET</div>';
 }
+const cardOf=src=>[...document.querySelectorAll('.card')].find(c=>c.dataset.src===src);
 
 // Viewer: swipe or arrows to move, phone back button or the X to close
 function show(){
-  $('#big').src=shots[at];
+  const src=shots[at];
+  $('#big').src=url(src);
   $('#pos').textContent=(at+1)+'/'+shots.length;
-  if(shots[at+1]) new Image().src=shots[at+1];
+  $('#tRot').hidden=$('#tDel').hidden=!isSd(src);
+  if(shots[at+1]) new Image().src=url(shots[at+1]);
 }
 function openView(src){
   shots=[...document.querySelectorAll('.card')].map(c=>c.dataset.src);
@@ -72,6 +97,7 @@ function openView(src){
   $('#view').classList.add('on'); document.body.style.overflow='hidden';
   history.pushState({view:1},''); show();
 }
+const viewing=()=>$('#view').classList.contains('on');
 function step(d){ const n=at+d; if(n>=0&&n<shots.length){ at=n; show(); } }
 function closeView(){ $('#view').classList.remove('on'); document.body.style.overflow=''; $('#big').removeAttribute('src'); }
 window.addEventListener("popstate",closeView);
@@ -83,20 +109,75 @@ $('#view').addEventListener('touchend',e=>{
   if(Math.abs(dx)>40) step(dx<0?1:-1);
 });
 document.addEventListener('keydown',e=>{
-  if(!$('#view').classList.contains('on')) return;
-  if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1); else if(e.key==='Escape') history.back();
+  if(!viewing()) return;
+  if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1);
+  else if(e.key==='Escape') history.back();
+  else if(e.key==='Delete'||e.key==='Backspace'){ e.preventDefault(); delCurrent(); }
+  else if(e.key==='r'||e.key==='R') rotCurrent();
 });
+$('#tEdit').onclick=()=>{ location.href=editUrl(shots[at]); };
+$('#tRot').onclick=()=>rotCurrent();
+$('#tDel').onclick=()=>delCurrent();
 
-$('#grid').addEventListener('click',async e=>{
+// Delete: the photo disappears instantly and is deleted from the SD after UNDO_MS, one at a time
+// (the camera serves one request at a time). UNDO puts it back in place.
+let queue=Promise.resolve(), last=null, toastTimer=0;
+const pending=new Map();                        // name -> timer
+function send(name){ queue=queue.then(()=>fetch('/api/delete?name='+encodeURIComponent(name),{method:'POST'})).then(r=>{ if(!r.ok) throw 0; }).catch(()=>{ toast('DELETE FAILED: '+name,false); }); }
+function remove(src){
+  const c=cardOf(src); if(!c) return;
+  const name=nameOf(src);
+  last={src,card:c,next:c.nextSibling};
+  c.remove(); total--; setCount();
+  pending.set(name,setTimeout(()=>{ pending.delete(name); send(name); },UNDO_MS));
+  toast('DELETED '+name,true);
+}
+function undo(){
+  if(!last) return;
+  const name=nameOf(last.src);
+  clearTimeout(pending.get(name)); pending.delete(name);
+  $('#grid').insertBefore(last.card,last.next&&last.next.parentNode?last.next:null);
+  total++; setCount();
+  if(viewing()){ shots=[...document.querySelectorAll('.card')].map(c=>c.dataset.src); at=Math.max(0,shots.indexOf(last.src)); show(); }
+  last=null; $('#toast').classList.remove('on');
+}
+function toast(t,canUndo){
+  $('#toastMsg').textContent=t; $('#undo').hidden=!canUndo;
+  $('#toast').classList.add('on');
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>{ $('#toast').classList.remove('on'); },UNDO_MS);
+}
+$('#undo').onclick=undo;
+function delCurrent(){
+  const src=shots[at]; if(!isSd(src)) return;
+  remove(src);
+  shots.splice(at,1);
+  if(!shots.length){ history.back(); return; }
+  if(at>=shots.length) at=shots.length-1;
+  show();
+}
+// If the page is closed early, pending deletions still go through.
+window.addEventListener('pagehide',()=>{ for(const [name,t] of pending){ clearTimeout(t); navigator.sendBeacon('/api/delete?name='+encodeURIComponent(name)); } pending.clear(); });
+
+// Rotate: the camera marks the orientation in the JPEG (no recompression); here we just reload.
+let rotating=false;
+async function rotCurrent(){
+  const src=shots[at]; if(!isSd(src)||rotating) return;
+  rotating=true; $('#tRot').textContent='...';
+  try{
+    const r=await fetch('/api/rotate?name='+encodeURIComponent(nameOf(src)),{method:'POST'});
+    if(!r.ok) throw 0;
+    ver[src]=Date.now();
+    const c=cardOf(src); if(c) c.querySelector('img').src=url(src);
+    if(shots[at]===src) $('#big').src=url(src);
+  }catch(_){ toast('ROTATE FAILED',false); }
+  rotating=false; $('#tRot').innerHTML='&#8635; ROTATE';
+}
+
+$('#grid').addEventListener('click',e=>{
   const c=e.target.closest('.card'); if(!c) return;
   const act=e.target.dataset.act;
   if(e.target.tagName==='IMG'||act==='save'){ openView(c.dataset.src); return; }
-  if(act==='del'){
-    const name=c.dataset.src.slice(4);
-    if(!confirm('Delete '+name+'?')) return;
-    const r=await fetch('/api/delete?name='+encodeURIComponent(name),{method:'POST'});
-    if(r.ok){ c.remove(); load(); } else alert('delete error');
-  }
+  if(act==='del') remove(c.dataset.src);
 });
 
 load();

@@ -654,6 +654,7 @@ static void handleEditUpload();
 static void handleEditDone();
 static void handlePhotoList();
 static void handlePhotoDelete();
+static void handlePhotoRotate();
 
 void setupWebServer();   // forward declaration
 
@@ -713,6 +714,7 @@ void setupWebServer() {
     server.on("/upload-edit", HTTP_POST, handleEditDone, handleEditUpload);
     server.on("/api/photos", handlePhotoList);
     server.on("/api/delete", HTTP_POST, handlePhotoDelete);
+    server.on("/api/rotate", HTTP_POST, handlePhotoRotate);
     serveConnectivityChecks();
     server.onNotFound(handleSDFile);
     server.begin();
@@ -1231,6 +1233,56 @@ static void handlePhotoList() {
     }
     server.sendContent("]}");
     server.sendContent("");
+}
+
+// Rotation without recompressing: our own APP1 with the EXIF orientation (tag 0x0112) right after
+// the SOI. The first time it's inserted by copying the file; after that only one byte changes.
+// Each request rotates 90° clockwise: 1 → 6 → 3 → 8 → 1.
+static const uint8_t EXIF_ROT[36] = {
+    0xFF, 0xE1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0,       // APP1, length 34, "Exif\0\0"
+    'M', 'M', 0x00, 0x2A, 0, 0, 0, 8,                       // big-endian TIFF, IFD0 at 8
+    0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 1, 0, 0,         // 1 entry: Orientation, SHORT, value
+    0, 0, 0, 0 };                                           // no next IFD
+static const int EXIF_ROT_VALUE = 29;                       // low byte of the value
+
+static int rotateNext(int v) { return v == 1 ? 6 : v == 6 ? 3 : v == 3 ? 8 : 1; }
+
+static bool rotatePhoto(const String& path) {
+    File f = SD_MMC.open(path, "r+");
+    if (!f) return false;
+    uint8_t head[sizeof(EXIF_ROT) + 2];
+    size_t n = f.read(head, sizeof(head));
+    if (n >= sizeof(head) && memcmp(head + 2, EXIF_ROT, EXIF_ROT_VALUE) == 0) {
+        uint8_t v = (uint8_t)rotateNext(head[2 + EXIF_ROT_VALUE]);
+        bool ok = f.seek(2 + EXIF_ROT_VALUE) && f.write(&v, 1) == 1;
+        f.close();
+        return ok;
+    }
+    if (n < 2 || head[0] != 0xFF || head[1] != 0xD8) { f.close(); return false; }
+    const String tmp = "/ROTATE.TMP";
+    File o = SD_MMC.open(tmp, FILE_WRITE);
+    uint8_t* buf = (uint8_t*)malloc(4096);
+    bool ok = o && buf;
+    if (ok) {
+        uint8_t seg[sizeof(EXIF_ROT)];
+        memcpy(seg, EXIF_ROT, sizeof(seg));
+        seg[EXIF_ROT_VALUE] = (uint8_t)rotateNext(1);
+        ok = o.write(head, 2) == 2 && o.write(seg, sizeof(seg)) == sizeof(seg) && f.seek(2);
+        for (size_t r; ok && (r = f.read(buf, 4096)) > 0; ) ok = o.write(buf, r) == r;
+    }
+    free(buf);
+    f.close();
+    if (o) o.close();
+    if (ok) ok = SD_MMC.remove(path) && SD_MMC.rename(tmp, path);
+    else SD_MMC.remove(tmp);
+    return ok;
+}
+
+static void handlePhotoRotate() {
+    const String name = server.arg("name");
+    if (!sdOK || !photoNameOk(name)) { server.send(400, "text/plain", "bad name"); return; }
+    if (!rotatePhoto("/" + name)) { server.send(500, "text/plain", "rotate failed"); return; }
+    server.send(200, "text/plain", "ok");
 }
 
 static void handlePhotoDelete() {
