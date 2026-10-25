@@ -32,8 +32,9 @@ h1{color:var(--m);font-size:15px;letter-spacing:3px;font-weight:normal}
 #pos{position:fixed;top:16px;left:12px;color:var(--m);font-size:11px}
 #close{position:fixed;top:6px;right:8px;color:var(--m);font-size:22px;padding:8px;cursor:pointer}
 #tools{display:flex;justify-content:center;gap:6px;padding:8px 10px 12px;border-top:1px solid var(--d)}
-#tools b{border:1px solid var(--d);color:var(--m);padding:7px 14px;font-weight:normal;cursor:pointer;user-select:none}
-#tools b:active{background:var(--d)}
+#tools b,#tools a{border:1px solid var(--d);color:var(--m);padding:7px 14px;font-weight:normal;cursor:pointer;user-select:none;text-decoration:none}
+#tools b:active,#tools a:active{background:var(--d)}
+.portal .save{display:none}
 #tools .del{color:var(--y)}
 #hold{color:var(--t);font-size:11px;text-align:center;padding-top:8px}
 @media (hover:hover){#hold{display:none}}
@@ -45,14 +46,18 @@ h1{color:var(--m);font-size:15px;letter-spacing:3px;font-weight:normal}
 <div class="note" id="portal" hidden>To save photos, close this window and open <b>192.168.4.1/gallery</b> in your browser</div>
 <div id="grid"></div>
 <div id="view"><span id="pos"></span><span id="close">&#10005;</span>
- <div id="hold">HOLD THE PHOTO TO SAVE OR SHARE</div>
+ <div id="hold">HOLD THE PHOTO OR TAP SAVE</div>
  <div id="stage"><img id="big" alt=""></div>
- <div id="tools"><b id="tEdit">&#9998; EDIT</b><b id="tRot">&#8635; ROTATE</b><b id="tDel" class="del">&#10005; DELETE</b></div>
+ <div id="tools"><a id="tSave" class="save">&#8595; SAVE</a><b id="tEdit">&#9998; EDIT</b><b id="tRot">&#8635; ROTATE</b><b id="tDel" class="del">&#10005; DELETE</b></div>
 </div>
 <div id="toast"><span id="toastMsg"></span><b id="undo">UNDO</b></div>
 <script>
 const $=s=>document.querySelector(s);
-if(new URLSearchParams(location.search).has('portal')) $('#portal').hidden=false;
+// The system "sign-in" window (captive portal) can't download or save
+// images: there, a notice says to open the gallery in the browser.
+const ua=navigator.userAgent;
+const portal=new URLSearchParams(location.search).has('portal')||(/iPhone|iPad/.test(ua)&&!/Safari/.test(ua));
+if(portal){ $('#portal').hidden=false; document.body.classList.add('portal'); }
 
 let shots=[], at=0, x0=null, total=0;
 const ver={};                                   // name -> version, to bypass the cache after rotating
@@ -64,10 +69,11 @@ function card(src,label,edit,removable){
   return `<div class="card${removable?'':' ram'}" data-src="${src}">`+
     `<img src="${src}" loading="lazy" alt="${label}">`+
     `<div class="bar"><a href="${edit}" aria-label="edit">&#9998;</a>`+
-    `<a data-act="save" aria-label="save">&#8595;</a>`+
+    `<a class="save" href="${src}" download="${dlName(src)}" aria-label="save">&#8595;</a>`+
     (removable?`<a class="del" data-act="del" aria-label="delete">&#10005;</a>`:'')+
     `</div></div>`;
 }
+const dlName=src=>isSd(src)?nameOf(src):'LAST.JPG';
 const editUrl=src=>isSd(src)?'/editor?file='+encodeURIComponent(nameOf(src)):'/editor?ram=1';
 function setCount(){ $('#count').textContent=total+' photos on SD'; }
 
@@ -89,6 +95,8 @@ function show(){
   $('#big').src=url(src);
   $('#pos').textContent=(at+1)+'/'+shots.length;
   $('#tRot').hidden=$('#tDel').hidden=!isSd(src);
+  $('#tSave').href=url(src); $('#tSave').download=dlName(src);
+  $('#hold').textContent=portal?'TO SAVE, OPEN 192.168.4.1/gallery IN YOUR BROWSER':'HOLD THE PHOTO OR TAP SAVE';
   if(shots[at+1]) new Image().src=url(shots[at+1]);
 }
 function openView(src){
@@ -176,7 +184,7 @@ async function rotCurrent(){
 $('#grid').addEventListener('click',e=>{
   const c=e.target.closest('.card'); if(!c) return;
   const act=e.target.dataset.act;
-  if(e.target.tagName==='IMG'||act==='save'){ openView(c.dataset.src); return; }
+  if(e.target.tagName==='IMG'){ openView(c.dataset.src); return; }
   if(act==='del') remove(c.dataset.src);
 });
 
