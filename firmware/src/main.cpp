@@ -1417,6 +1417,8 @@ static void drawApQr() {
     nxo::textAt(tft, AP_SSID,  tx, top + nxo::U(40), nxo::TS(2), nxo::pal.wht);
     nxo::textAt(tft, "THEN TAP",  tx, top + nxo::U(70), 1, nxo::pal.mid);
     nxo::textAt(tft, "\"SIGN IN\"", tx, top + nxo::U(82), 1, nxo::pal.mid);
+    nxo::textAt(tft, "ON A PC OPEN", tx, top + nxo::U(106), 1, nxo::pal.mid);      // a computer doesn't open the portal by itself
+    nxo::textAt(tft, WiFi.softAPIP().toString().c_str(), tx, top + nxo::U(118), 1, nxo::pal.wht);
     nxo::textAt(tft, "CLICK: EXIT", tx, nxo::SCREEN_H - nxo::U(16), 1, nxo::pal.mid);
 }
 
