@@ -777,82 +777,90 @@ static uint16_t* capBuf = nullptr;
 
 static JPEGDEC  _jpeg;
 
-// Full-screen preview: the photo (1024x768) is decoded at 1/4 (256x192)
+// Full-screen preview: the JPEG is decoded downscaled (at most PV_W x PV_H)
 // into a PSRAM buffer and then scaled to the panel's 320x240.
-static const int PV_W = 256, PV_H = 192;
+static const int PV_W = 320, PV_H = 240;
 static uint16_t* _pvBuf = nullptr;
+static int _pvW = 0, _pvH = 0;     // decoded size in _pvBuf
+
+// JPEGDEC scale with the largest decoded width that doesn't exceed PV_W: decoding more
+// only costs time, because it's then reduced to the panel. 1024 → 1/4, 2560 → 1/8.
+static int jpegScaleFor(int width) {
+    for (int s : { 0, JPEG_SCALE_HALF, JPEG_SCALE_QUARTER }) if (width / (s ? s : 1) <= PV_W) return s;
+    return JPEG_SCALE_EIGHTH;
+}
 
 int previewCallback(JPEGDRAW* pDraw) {
     if (!_pvBuf) return 1;
     for (int y = 0; y < pDraw->iHeight; y++) {
         int dy = pDraw->y + y;
-        if (dy < 0 || dy >= PV_H) continue;
+        if (dy < 0 || dy >= _pvH) continue;
         for (int x = 0; x < pDraw->iWidth; x++) {
             int dx = pDraw->x + x;
-            if (dx < 0 || dx >= PV_W) continue;
-            _pvBuf[dy * PV_W + dx] = pDraw->pPixels[y * pDraw->iWidth + x];
+            if (dx < 0 || dx >= _pvW) continue;
+            _pvBuf[dy * _pvW + dx] = pDraw->pPixels[y * pDraw->iWidth + x];
         }
     }
     return 1;
 }
 
-// Viewfinder frame: the XGA JPEG decoded at 1/4 (256x192) and upscaled to the panel. Big-endian RGB565.
+// Decodes buf into dst (PV_W x PV_H) at jpegScaleFor's scale and leaves the decoded size
+// in w/h. BIG_ENDIAN on purpose: it's drawn with writePixels(..., bigEndian=true).
+static bool pvDecode(const uint8_t* buf, size_t len, uint16_t* dst, int& w, int& h) {
+    if (!_jpeg.openRAM((uint8_t*)buf, (int)len, previewCallback)) return false;
+    const int s = jpegScaleFor(_jpeg.getWidth()), d = s ? s : 1;
+    w = min(_jpeg.getWidth() / d, PV_W);
+    h = min(_jpeg.getHeight() / d, PV_H);
+    _pvBuf = dst; _pvW = w; _pvH = h;
+    _jpeg.setPixelType(RGB565_BIG_ENDIAN);
+    _jpeg.decode(0, 0, s);
+    _jpeg.close();
+    _pvBuf = nullptr;
+    return true;
+}
+
+// Scales src (w x h) to dst (full panel) by nearest neighbor.
+static void pvScaleToPanel(const uint16_t* src, int w, int h, uint16_t* dst) {
+    const int W = nxo::SCREEN_W, H = nxo::SCREEN_H;
+    for (int y = 0; y < H; y++) {
+        const uint16_t* row = src + (size_t)(y * h / H) * w;
+        uint16_t* out = dst + (size_t)y * W;
+        for (int x = 0; x < W; x++) out[x] = row[x * w / W];
+    }
+}
+
+// Viewfinder frame: the downscaled decoded JPEG (vfDec, without HUD) upscaled to the panel in vfFrame,
+// where the HUD is then composited. Big-endian RGB565.
 static uint16_t* vfDec   = nullptr;
+static int       vfDecW  = 0, vfDecH = 0;
 static uint16_t* vfFrame = nullptr;
 
 static bool vfDecodeJpeg(const uint8_t* buf, size_t len) {
     if (!vfDec)   vfDec   = (uint16_t*)ps_malloc((size_t)PV_W * PV_H * 2);
     if (!vfFrame) vfFrame = (uint16_t*)ps_malloc((size_t)nxo::SCREEN_W * nxo::SCREEN_H * 2);
     if (!vfDec || !vfFrame) return false;
-    if (!_jpeg.openRAM((uint8_t*)buf, (int)len, previewCallback)) return false;
-    _pvBuf = vfDec;
-    _jpeg.setPixelType(RGB565_BIG_ENDIAN);
-    _jpeg.decode(0, 0, JPEG_SCALE_QUARTER);
-    _jpeg.close();
-    _pvBuf = nullptr;
-    const int W = nxo::SCREEN_W, H = nxo::SCREEN_H;
-    for (int y = 0; y < H; y++) {
-        const uint16_t* row = vfDec + (size_t)(y * PV_H / H) * PV_W;
-        uint16_t* out = vfFrame + (size_t)y * W;
-        for (int x = 0; x < W; x++) out[x] = row[x * PV_W / W];
-    }
+    if (!pvDecode(buf, len, vfDec, vfDecW, vfDecH)) return false;
+    pvScaleToPanel(vfDec, vfDecW, vfDecH, vfFrame);
     return true;
 }
 
-// Decodes the JPEG into _pvBuf (256x192, big-endian like the viewfinder). false = out of memory or broken JPEG.
-static bool previewDecode(uint8_t* buf, size_t len) {
-    _pvBuf = (uint16_t*)ps_malloc((size_t)PV_W * PV_H * 2);
-    if (!_pvBuf) return false;
-    memset(_pvBuf, 0, (size_t)PV_W * PV_H * 2);
-    if (!_jpeg.openRAM(buf, (int)len, previewCallback)) { free(_pvBuf); _pvBuf = nullptr; return false; }
-    // BIG_ENDIAN on purpose: it's drawn with writePixels(..., bigEndian=true), same as the viewfinder.
-    _jpeg.setPixelType(RGB565_BIG_ENDIAN);
-    _jpeg.decode(0, 0, JPEG_SCALE_QUARTER);
-    _jpeg.close();
-    return true;
-}
-
-// Scales _pvBuf (256x192) to capBuf (full panel) by nearest neighbor and frees _pvBuf.
-static bool capScalePreview() {
+static bool capEnsureBuf() {
     if (!capBuf) capBuf = (uint16_t*)ps_malloc((size_t)nxo::SCREEN_W * nxo::SCREEN_H * 2);
-    if (!capBuf) return false;
-    const int W = nxo::SCREEN_W, H = nxo::SCREEN_H;
-    for (int y = 0; y < H; y++) {
-        const uint16_t* row = _pvBuf + (size_t)(y * PV_H / H) * PV_W;
-        uint16_t* out = capBuf + (size_t)y * W;
-        for (int x = 0; x < W; x++) out[x] = row[x * PV_W / W];
-    }
-    return true;
+    return capBuf != nullptr;
 }
 
 // Capture animation timings (ms).
 static const int CAP_HOLD_MS = 60, CAP_SCAN_MS = 225, CAP_GAP_MS = 40, CAP_REVEAL_STEP_MS = 15;
 
-// Fills capBuf with the JPEG in buf. false = couldn't decode.
+// Fills capBuf with the JPEG in buf. false = out of memory or broken JPEG.
 static bool capPreviewFromJpeg(uint8_t* buf, size_t len) {
-    if (!previewDecode(buf, len)) return false;
-    bool ok = capScalePreview();
-    free(_pvBuf); _pvBuf = nullptr;
+    uint16_t* dec = (uint16_t*)ps_malloc((size_t)PV_W * PV_H * 2);
+    if (!dec) return false;
+    memset(dec, 0, (size_t)PV_W * PV_H * 2);
+    int w, h;
+    bool ok = pvDecode(buf, len, dec, w, h) && capEnsureBuf();
+    if (ok) pvScaleToPanel(dec, w, h, capBuf);
+    free(dec);
     return ok;
 }
 
@@ -909,8 +917,7 @@ static void capDemo() {
 
 // Fills capBuf with the already processed photo (RGB888 at half resolution), without going through JPEG.
 static bool capPreviewFromFx(const nxo::FxImage& img) {
-    if (!capBuf) capBuf = (uint16_t*)ps_malloc((size_t)nxo::SCREEN_W * nxo::SCREEN_H * 2);
-    if (!capBuf) return false;
+    if (!capEnsureBuf()) return false;
     const int W = nxo::SCREEN_W, H = nxo::SCREEN_H;
     for (int y = 0; y < H; y++) {
         const uint8_t* row = img.rgb + (size_t)(y * img.h / H) * img.w * 3;
