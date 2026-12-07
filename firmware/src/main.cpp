@@ -655,10 +655,14 @@ static void camSleep() {
 // Powers back up in viewfinder mode. Takes ~250ms, so it's only called when returning to the VF.
 static bool camInVfMode() { return camAwake && camFmt == VF_FMT && camSize == vfSize(); }
 
+// In HD the 5 MP frames don't fit in the driver's ceiling at camQuality: starting there makes the
+// first fb_get time out (~4 s) until camAdaptQuality switches to CAM_QUALITY_SAFE.
+static uint8_t vfStartQuality() { return hdActive() ? max(camQuality, CAM_QUALITY_SAFE) : camQuality; }
+
 static bool camWake() {
     if (camInVfMode()) return true;
     Serial.println("[CAM] wake");
-    return initCamera(VF_FMT, vfSize(), camQuality, 2);
+    return initCamera(VF_FMT, vfSize(), vfStartQuality(), 2);
 }
 
 // ─── Viewfinder / VF ─────────────────────────────────────────────────────────
@@ -1491,7 +1495,7 @@ void setup() {
     nxo::bootCellsInit(tft);
 
     nxo::bootCheckBegin(tft, nxo::CHK_CAM);
-    bool camOK = initCamera(VF_FMT, vfSize(), camQuality, 2);
+    bool camOK = initCamera(VF_FMT, vfSize(), vfStartQuality(), 2);
     nxo::bootCheckEnd(tft, nxo::CHK_CAM, camOK);
 
     nxo::bootCheckBegin(tft, nxo::CHK_MEM);
@@ -1960,10 +1964,11 @@ void loop() {
         syncModel(); nxo::vfDrawStatus(tft, mm, wifiShort());
     }
 
+    // Counts consecutive nulls: isolated ones are already absorbed by camAdaptQuality.
+    static int nullCount = 0;
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
         camAdaptQuality(0);
-        static int nullCount = 0;
         if (++nullCount >= 10) {
             nullCount = 0;
             Serial.println("[CAM] reinit");
@@ -1972,6 +1977,7 @@ void loop() {
         delay(5);  // avoids busy-looping when the camera returns null
         return;
     }
+    nullCount = 0;
 
     // measure luma before processing: SCCB goes AFTER fb_return so it doesn't block the DMA
     bool doAE = (++vfFrameCnt % 6 == 0);   // every 6 frames, re-read what the sensor measured
