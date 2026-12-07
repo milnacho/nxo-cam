@@ -987,20 +987,29 @@ static SemaphoreHandle_t sdDone;
 static void storePhoto() {
     int n = nextPhotoNumber();
     if (n) sprintf(sdFilename, "/PHOTO_%04d.JPG", n);
+    char tail[sizeof(sdNote)];
+    strlcpy(tail, sdNote + sdNoteTail, sizeof(tail));
     // With scale > 1 the photo with effects comes out smaller than the sensor's: the original is written
     // first as _O, before fxEncode replaces it in photoBuf.
     char orig[32] = "";
     if (n && sdFx && sdFx->scale > 1.0f) {
         char note[sizeof(sdNote)];
-        snprintf(note, sizeof(note), "NXO fx=OFF%s", sdNote + sdNoteTail);
+        snprintf(note, sizeof(note), "NXO fx=OFF%s", tail);
         sprintf(orig, "/PHOTO_%04d_O.JPG", n);
         if (!writeJpeg(orig, photoBuf, photoLen, note)) orig[0] = '\0';
     }
+    const bool hadLook = sdFx;
     bool look = sdFx && nxo::fxEncode(*sdFx, &photoBuf, &photoLen);
     sdFx = nullptr;
-    // Without effects the original keeps the photo's name, so it always shows up in the galleries.
-    if (orig[0] && !look) sdSaved = SD_MMC.rename(orig, sdFilename);
-    else sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
+    // If compression failed, photoBuf is still the raw one and is saved as the photo.
+    if (hadLook && !look) snprintf(sdNote, sizeof(sdNote), "NXO fx=FAIL%s", tail);
+    sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
+    // Without effects the _O is redundant; if the photo couldn't be written either, the _O becomes the photo,
+    // so it always shows up in the galleries.
+    if (orig[0] && !look) {
+        if (sdSaved) SD_MMC.remove(orig);
+        else sdSaved = SD_MMC.rename(orig, sdFilename);
+    }
 }
 
 static void storeTask(void*) {
