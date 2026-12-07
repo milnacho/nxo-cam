@@ -171,6 +171,21 @@ static nxo::MenuModel mm;               // menu drawing model (kept in sync by s
 static bool     vfNeedsClear = true;
 
 static int  leSeconds    = 0;   // 0=OFF, 3, 5, 10
+
+// Viewfinder and photo at 2560x1920. Long exposure stacks XGA frames, so with it on
+// the setting stays saved but doesn't apply.
+static bool hdMode = false;
+static bool hdActive() { return hdMode && leSeconds == 0; }
+static void hdSave() {
+    uiPrefs.begin("ui", false);
+    uiPrefs.putBool("hd", hdMode);
+    uiPrefs.end();
+}
+static void hdLoad() {
+    uiPrefs.begin("ui", true);
+    hdMode = uiPrefs.getBool("hd", false);
+    uiPrefs.end();
+}
 // ─── EC11 rotary encoder ───────────────────────────────────────────────────
 
 static volatile int8_t encAccum   = 0;   // detents waiting to be consumed
@@ -509,8 +524,8 @@ static bool camAwake = false;
 
 // Viewfinder mode. camFmt/camSize = mode the sensor was left in by the last init.
 // It's the same as the photo's: when shooting there's no need to reinit the sensor or wait for it to converge.
-static const pixformat_t VF_FMT  = PIXFORMAT_JPEG;
-static const framesize_t VF_SIZE = FRAMESIZE_XGA;
+static const pixformat_t VF_FMT = PIXFORMAT_JPEG;
+static framesize_t vfSize() { return hdActive() ? FRAMESIZE_QSXGA : FRAMESIZE_XGA; }
 static pixformat_t camFmt;
 static framesize_t camSize;
 
@@ -622,12 +637,12 @@ static void camSleep() {
 }
 
 // Powers back up in viewfinder mode. Takes ~250ms, so it's only called when returning to the VF.
-static bool camInVfMode() { return camAwake && camFmt == VF_FMT && camSize == VF_SIZE; }
+static bool camInVfMode() { return camAwake && camFmt == VF_FMT && camSize == vfSize(); }
 
 static bool camWake() {
     if (camInVfMode()) return true;
     Serial.println("[CAM] wake");
-    return initCamera(VF_FMT, VF_SIZE, camQuality, 2);
+    return initCamera(VF_FMT, vfSize(), camQuality, 2);
 }
 
 // ─── Viewfinder / VF ─────────────────────────────────────────────────────────
@@ -864,6 +879,14 @@ static bool capPreviewFromJpeg(uint8_t* buf, size_t len) {
     return ok;
 }
 
+// Fills capBuf with the last viewfinder frame, without HUD. In HD decompressing the photo's 5 MP
+// for the preview would take longer than the whole animation; the frame is from an instant earlier.
+static bool capPreviewFromVf() {
+    if (!vfDec || !vfDecW || !capEnsureBuf()) return false;
+    pvScaleToPanel(vfDec, vfDecW, vfDecH, capBuf);
+    return true;
+}
+
 // Negative of capBuf, scan and develop.
 static void capAnimate() {
     nxo::capBegin(tft, capBuf, nxo::SCREEN_W, nxo::vfVisibleH());
@@ -993,19 +1016,19 @@ static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
     // longer than the dim timeout and would come back with the screen already off.
     blNoteActivity();
 
-    // What settings the photo was taken with, to compare later. Null fx with effects on = the look failed.
+    // What settings the photo was taken with, to compare later. Null fx with effects on outside HD = the look failed.
     static const char* LEVEL_NAME[] = { "AUTO", "LOW", "MED", "HIGH" };
     const nxo::FxSettings& s = fx ? fx->s : ::fx;
     int n = fx ? snprintf(sdNote, sizeof(sdNote), "NXO fx sort=%s%s chroma=%d sat=%d 8bit=%d noir=%d inv=%d lvl=%s gf=%.2f",
                           nxo::SORT_NAMES[s.sort], s.sort == nxo::SORT_ALT ? (fx->vertical ? ":V" : ":H") : "",
                           s.chroma, s.sat, s.eight, s.noir, s.invert, LEVEL_NAME[s.level & 3], fx->gf)
-               : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() ? "FAIL" : "OFF");
+               : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() && !hdActive() ? "FAIL" : "OFF");
     snprintf(sdNote + n, sizeof(sdNote) - n, " aec=%d gain=%d ev=%d q=%d le=%d",
              vfAecValue, vfAgcGain, evComp, camQualityNow, leSeconds);
     Serial.printf("[NOTE] %s\n", sdNote);
 
     uint32_t tA = animT0 ? animT0 : millis();
-    bool shown = fx ? capPreviewFromFx(*fx) : animT0 || capPreviewFromJpeg(photoBuf, photoLen);
+    bool shown = fx ? capPreviewFromFx(*fx) : animT0 || (hdActive() ? capPreviewFromVf() : capPreviewFromJpeg(photoBuf, photoLen));
     if (!sdDone) sdDone = xSemaphoreCreateBinary();
     sdFx = fx;
     sdFilename[0] = '\0';
@@ -1115,7 +1138,7 @@ void takePhoto() {
     nxo::capWaitStart(tft, "SENSOR");   // shutter: animated reticle on core 0
     uint32_t tT0 = millis();
 
-    // the viewfinder already leaves the sensor in XGA JPEG: only reinit if it was off
+    // the viewfinder already leaves the sensor in the photo JPEG: only reinit if it was off
     if (!camWake()) {
         nxo::screenMessage(tft, "ERROR", "CAMERA ERROR", nullptr, nxo::pal.accent);
         delay(2000);
@@ -1154,11 +1177,11 @@ void takePhoto() {
 
     // The look (nxo_fx): decodes, filters and recompresses. If it fails, the photo stays raw.
     // The effects start first; the raw photo's preview is decoded at the same time and the
-    // negative is animated until they finish.
+    // negative is animated until they finish. In HD there are no effects yet: the raw one is saved.
     nxo::FxImage look;
     bool hasLook = false;
     uint32_t animT0 = 0;
-    if (photoBuf && fx.any()) {
+    if (photoBuf && fx.any() && !hdActive()) {
         if (!sdDone) sdDone = xSemaphoreCreateBinary();
         if (!fxGo) fxGo = xSemaphoreCreateBinary();
         fxJob.out = &look; fxJob.gf = glitchFactor(); fxJob.ok = false; fxJob.done = false; fxJob.store = false;
@@ -1396,6 +1419,7 @@ void setup() {
     // Before drawing anything: if the pin is left floating the light doesn't turn on.
     blLoad();                                        // brightness chosen last time
     fxLoad();                                        // look chosen last time
+    hdLoad();                                        // before the first initCamera
     ledcAttachChannel(TFT_BL, 5000, 8, BL_PWM_CH);   // 5 kHz: no flicker or whine
     ledcWrite(TFT_BL, tftBrightness);                // direct: blApply would skip it if it matches
     blCurrent      = tftBrightness;
@@ -1419,7 +1443,7 @@ void setup() {
     nxo::bootCellsInit(tft);
 
     nxo::bootCheckBegin(tft, nxo::CHK_CAM);
-    bool camOK = initCamera(VF_FMT, VF_SIZE, camQuality, 2);
+    bool camOK = initCamera(VF_FMT, vfSize(), camQuality, 2);
     nxo::bootCheckEnd(tft, nxo::CHK_CAM, camOK);
 
     nxo::bootCheckBegin(tft, nxo::CHK_MEM);
@@ -1613,6 +1637,8 @@ static void syncModel() {
     for (int i = 0; i < nxo::FX_N; i++) mm.fx[i] = fxRowGet(i);
     mm.fxLevel = fx.level;
     mm.bright  = tftBrightness;
+    mm.hd      = hdMode;
+    mm.hdOn    = hdActive();
     mm.wifiStatus = wifiAP ? "AP MODE" : "OFFLINE";
 }
 
@@ -1734,6 +1760,7 @@ static void menuClick() {
             switch (mm.setSel) {
                 case 0: leSeconds = SECS_VAL[(mm.expIdx + 1) % 4]; vfApplyExposure(); break;
                 case 1: timerSecs = SECS_VAL[(mm.tmrIdx + 1) % 4]; break;
+                case 2: hdMode = !hdMode; hdSave(); break;
                 default: briNext(); break;
             }
             syncModel(); menuDrawSetRows(tft, mm, mm.setSel, true);

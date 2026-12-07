@@ -109,11 +109,12 @@ void menuDrawFxRows(Adafruit_GFX& g, MenuModel& m, uint8_t prevSel, bool focus) 
 
 // ── SETTINGS ──
 static void drawSetRow(Adafruit_GFX& g, const MenuModel& m, int i, bool focus) {
-    static const char* NAMES[SET_N] = { "LONG EXP", "TIMER", "BRIGHTNESS" };
+    static const char* NAMES[SET_N] = { "LONG EXP", "TIMER", "HD", "BRIGHTNESS" };
     char buf[8];
     const char* val;
     bool on = false;
-    if (i == 2) { snprintf(buf, sizeof(buf), "%d%%", (m.bright * 100 + 127) / 255); val = buf; }
+    if (i == 3) { snprintf(buf, sizeof(buf), "%d%%", (m.bright * 100 + 127) / 255); val = buf; }
+    else if (i == 2) { val = m.hd ? "ON" : "OFF"; on = m.hd; }
     else { uint8_t k = i == 0 ? m.expIdx : m.tmrIdx; val = SECS[k]; on = k != 0; }
     drawListRow(g, i, rowW() - U(8), NAMES[i], val, on, focus && (i == m.setSel));   // same width as FX
 }
@@ -189,6 +190,7 @@ void vfDrawStatus(Adafruit_GFX& g, const MenuModel& m, const char* wifiShort) {
     char s[64] = "";
     int n = 0;
     int fxc = 0; for (int i = 0; i < FX_N; i++) if (m.fx[i] != 0) fxc++;
+    if (m.hdOn)   n += snprintf(s + n, sizeof(s) - n, "HD ");
     if (m.expIdx) n += snprintf(s + n, sizeof(s) - n, "EXP %s ", SECS[m.expIdx]);
     if (m.tmrIdx) n += snprintf(s + n, sizeof(s) - n, "TMR %s ", SECS[m.tmrIdx]);
     if (fxc)      n += snprintf(s + n, sizeof(s) - n, "FX %d ", fxc);

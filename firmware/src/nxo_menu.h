@@ -13,7 +13,7 @@ enum Tab : uint8_t { T_FX = 0, T_SET, T_GAL, T_EXIT, N_TABS };
 constexpr int FX_N    = 6;          // PIXEL SORT, CHROMA AB, SATURATE, 8-BIT, NOIR, INVERT
 constexpr int FX_ROWS = FX_N + 1;   // + INTENSITY row
 constexpr int FX_VIS  = 4;          // rows visible at a time (large text): the list scrolls
-constexpr int SET_N   = 3;          // LONG EXP, TIMER, BRIGHTNESS
+constexpr int SET_N   = 4;          // LONG EXP, TIMER, HD, BRIGHTNESS
 
 extern const char* SECS[4];         // OFF 3S 5S 10S
 extern const char* FX_NAMES[FX_N];
@@ -24,6 +24,8 @@ struct MenuModel {
     uint8_t     fx[FX_N] = { 1, 1, 1, 0, 0, 0 };   // 0 = OFF; row 0 (PIXEL SORT) uses SORT_NAMES
     uint8_t     fxLevel = 0;
     uint8_t     bright = 180;             // 0..255
+    bool        hd = false;               // HD setting of the menu
+    bool        hdOn = false;             // HD applies in the viewfinder (long exposure overrides it)
     const char* wifiStatus = "OFFLINE";   // network status in the GALLERY panel (AP MODE / OFFLINE)
     uint8_t     fxSel = 0, setSel = 0;    // cursors
     uint8_t     fxTop = 0;                // first visible FX row (window of FX_VIS rows)
