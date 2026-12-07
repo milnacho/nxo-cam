@@ -866,6 +866,21 @@ static void capAnimate() {
     nxo::capReveal(tft, capBuf, nxo::SCREEN_W, nxo::SCREEN_H, CAP_REVEAL_STEP_MS);
 }
 
+// Negative of capBuf and scan while another task works: the bar advances by time up to 95 %
+// of expectMs and waits there for done. Never shorter than the fixed scan, so the animation reads the same.
+// Ends with the bar at 100 %: from there capBuf is no longer read and can be overwritten with the final photo.
+static void capAnimateWhile(volatile bool& done, uint32_t expectMs) {
+    nxo::capBegin(tft, capBuf, nxo::SCREEN_W, nxo::vfVisibleH());
+    delay(CAP_HOLD_MS);
+    const uint32_t floorMs = CAP_SCAN_MS, spanMs = expectMs > floorMs ? expectMs : floorMs, t0 = millis();
+    for (uint32_t pct = 0; pct < 100; delay(CAP_SCAN_MS / 12)) {
+        uint32_t t = millis() - t0, p = 100 * t / spanMs;
+        if (p > 95) p = 95;
+        if (done) { uint32_t f = 100 * t / floorMs; if (f > p) p = f > 100 ? 100 : f; }
+        if (p > pct) { pct = p; nxo::capStep(tft, (int)pct, nullptr); }
+    }
+}
+
 // Negative of the real photo, scan and develop. false = couldn't decode (the screen stays black).
 static bool capAnimatePhoto() {
     bool ok = capPreviewFromJpeg(photoBuf, photoLen);
@@ -927,12 +942,46 @@ static void storeTask(void*) {
     vTaskDelete(nullptr);
 }
 
+// takePhoto's effects on core 0 while core 1 animates, and then compression and saving
+// in the same task. Same priority as the loop: the half of the effects that fxProcess sends to
+// core 1 shares time with the animation, which is almost always in delay(). Its own JPEGDEC
+// lets the raw photo's preview be decoded at the same time with _jpeg. photoBuf belongs only to this task.
+static JPEGDEC fxJpeg;
+static struct {
+    nxo::FxImage* out; float gf; bool ok; uint32_t ms;
+    volatile bool done;
+    bool parked, store;             // parked: waits for go to save (store) or finish
+} fxJob;
+static SemaphoreHandle_t fxGo;
+static uint32_t fxExpectMs = 1500;  // how long the effects task took on the previous photo
+
+static void fxTask(void*) {
+    uint32_t t0 = millis();
+    fxJob.ok = nxo::fxDecodeProcess(fxJpeg, photoBuf, photoLen, fx, fxJob.gf, *fxJob.out);
+    fxJob.ms = millis() - t0;
+    fxJob.done = true;
+    xSemaphoreTake(fxGo, portMAX_DELAY);    // finishCapture already copied the preview: fxEncode frees rgb
+    if (fxJob.store) { storePhoto(); xSemaphoreGive(sdDone); }
+    vTaskDelete(nullptr);
+}
+
+// Compression and saving on core 0: in the effects task if it's waiting, otherwise in a new one.
+static bool storeStart() {
+    if (fxJob.parked) { fxJob.parked = false; fxJob.store = true; xSemaphoreGive(fxGo); return true; }
+    return xTaskCreatePinnedToCore(storeTask, "store", 24576, nullptr, 1, nullptr, 0) == pdPASS;
+}
+
 // Common ending for takePhoto and long exposure. fx = processed photo still to be compressed
-// (nullptr: photoBuf is already the final photo). Turns the sensor off, develops the photo bottom
-// to top while it compresses and saves, shows the name and waits for the shutter button (or 6 s).
+// (nullptr: photoBuf is already the final photo). animT0 = millis() of the negative if it was already scanned with the
+// raw photo in capBuf (0: the whole animation is still pending). Develops the photo bottom to top while it
+// compresses and saves, shows the name and waits for the shutter button (or 6 s).
 // The sensor stays in viewfinder mode: no need to reinit it when returning.
-static void finishCapture(nxo::FxImage* fx = nullptr) {
-    if (!photoBuf) { if (fx) free(fx->rgb); nxo::capWaitStop(); vfNeedsClear = true; return; }
+static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
+    if (!photoBuf) {
+        if (fx) free(fx->rgb);
+        if (fxJob.parked) { fxJob.parked = false; xSemaphoreGive(fxGo); }
+        nxo::capWaitStop(); vfNeedsClear = true; return;
+    }
     // Taking a photo counts as activity: long exposure can take
     // longer than the dim timeout and would come back with the screen already off.
     blNoteActivity();
@@ -948,15 +997,19 @@ static void finishCapture(nxo::FxImage* fx = nullptr) {
              vfAecValue, vfAgcGain, evComp, camQualityNow, leSeconds);
     Serial.printf("[NOTE] %s\n", sdNote);
 
-    uint32_t tA = millis();
-    bool shown = fx ? capPreviewFromFx(*fx) : capPreviewFromJpeg(photoBuf, photoLen);
+    uint32_t tA = animT0 ? animT0 : millis();
+    bool shown = fx ? capPreviewFromFx(*fx) : animT0 || capPreviewFromJpeg(photoBuf, photoLen);
     if (!sdDone) sdDone = xSemaphoreCreateBinary();
     sdFx = fx;
     sdFilename[0] = '\0';
-    bool async = sdDone && xTaskCreatePinnedToCore(storeTask, "store", 24576, nullptr, 1, nullptr, 0) == pdPASS;
+    bool async = sdDone && storeStart();
     if (!async) storePhoto();
     nxo::capWaitStop();                 // the reticle releases the panel
-    if (shown) capAnimate();
+    if (shown && animT0) {              // the scan was already done: the ending runs together with the save
+        nxo::capEnd(tft);
+        delay(CAP_GAP_MS);
+        nxo::capReveal(tft, capBuf, nxo::SCREEN_W, nxo::SCREEN_H, CAP_REVEAL_STEP_MS);
+    } else if (shown) capAnimate();
     uint32_t tB = millis();
     if (async) xSemaphoreTake(sdDone, portMAX_DELAY);
     Serial.printf("[T] anim=%lu sd wait=%lu ms\n", (unsigned long)(tB - tA), (unsigned long)(millis() - tB));
@@ -1093,14 +1146,30 @@ void takePhoto() {
     esp_camera_fb_return(fb); fb = nullptr;
 
     // The look (nxo_fx): decodes, filters and recompresses. If it fails, the photo stays raw.
+    // The effects start first; the raw photo's preview is decoded at the same time and the
+    // negative is animated until they finish.
     nxo::FxImage look;
     bool hasLook = false;
+    uint32_t animT0 = 0;
     if (photoBuf && fx.any()) {
-        nxo::capWaitPhase("FX");
-        hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, glitchFactor(), look);
+        if (!sdDone) sdDone = xSemaphoreCreateBinary();
+        if (!fxGo) fxGo = xSemaphoreCreateBinary();
+        fxJob.out = &look; fxJob.gf = glitchFactor(); fxJob.ok = false; fxJob.done = false; fxJob.store = false;
+        fxJob.parked = sdDone && fxGo && xTaskCreatePinnedToCore(fxTask, "fx", 24576, nullptr, 1, nullptr, 0) == pdPASS;
+        if (fxJob.parked) {
+            bool pv = capPreviewFromJpeg(photoBuf, photoLen);
+            nxo::capWaitStop();                 // the reticle releases the panel
+            if (pv) { animT0 = millis(); capAnimateWhile(fxJob.done, fxExpectMs); }
+            else while (!fxJob.done) delay(5);
+            hasLook = fxJob.ok;
+            if (hasLook) fxExpectMs = fxJob.ms;
+        } else {
+            nxo::capWaitPhase("FX");
+            hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, fxJob.gf, look);
+        }
     }
 
-    finishCapture(hasLook ? &look : nullptr);
+    finishCapture(hasLook ? &look : nullptr, animT0);
 }
 
 // ─── Web editor ──────────────────────────────────────────────────────────────
