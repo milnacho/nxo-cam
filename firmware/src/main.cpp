@@ -775,17 +775,16 @@ static bool writeJpeg(const char* path, const uint8_t* buf, size_t len, const ch
     File f = SD_MMC.open(path, FILE_WRITE);
     if (!f) return false;
     size_t noteLen = note ? strlen(note) : 0;
+    bool ok;
     if (noteLen && len > 2 && buf[0] == 0xFF && buf[1] == 0xD8) {
         const uint8_t com[4] = { 0xFF, 0xFE, (uint8_t)((noteLen + 2) >> 8), (uint8_t)(noteLen + 2) };
-        f.write(buf, 2);
-        f.write(com, 4);
-        f.write((const uint8_t*)note, noteLen);
-        f.write(buf + 2, len - 2);
+        ok = f.write(buf, 2) == 2 && f.write(com, 4) == 4
+          && f.write((const uint8_t*)note, noteLen) == noteLen && f.write(buf + 2, len - 2) == len - 2;
     } else {
-        f.write(buf, len);
+        ok = f.write(buf, len) == len;
     }
     f.close();
-    return true;
+    return ok;
 }
 
 // ─── FX intensity (0 = subtle, 1 = aggressive) ───────────────────────────────
@@ -1000,7 +999,7 @@ static void storePhoto() {
         char note[sizeof(sdNote)];
         snprintf(note, sizeof(note), "NXO fx=OFF%s", tail);
         sprintf(orig, "/PHOTO_%04d_O.JPG", n);
-        if (!writeJpeg(orig, photoBuf, photoLen, note)) orig[0] = '\0';
+        if (!writeJpeg(orig, photoBuf, photoLen, note)) { SD_MMC.remove(orig); orig[0] = '\0'; }
     }
     const bool hadLook = sdFx;
     bool look = sdFx && nxo::fxEncode(*sdFx, &photoBuf, &photoLen);
@@ -1008,11 +1007,11 @@ static void storePhoto() {
     // If compression failed, photoBuf is still the raw one and is saved as the photo.
     if (hadLook && !look) snprintf(sdNote, sizeof(sdNote), "NXO fx=FAIL%s", tail);
     sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
-    // Without effects the _O is redundant; if the photo couldn't be written either, the _O becomes the photo,
-    // so it always shows up in the galleries.
-    if (orig[0] && !look) {
+    // Without effects the _O is redundant. If the photo couldn't be written (with or without effects), the _O becomes
+    // the photo, so it always shows up in the galleries; anything left half-written is deleted first.
+    if (orig[0] && (!look || !sdSaved)) {
         if (sdSaved) SD_MMC.remove(orig);
-        else sdSaved = SD_MMC.rename(orig, sdFilename);
+        else { SD_MMC.remove(sdFilename); sdSaved = SD_MMC.rename(orig, sdFilename); }
     }
 }
 
