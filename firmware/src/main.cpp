@@ -315,6 +315,15 @@ static void aeSetNightLimits() {
     s->set_reg(s, 0x3A00, 0x04, 0x04);
 }
 
+// Longest exposure the AE uses without stretching the frame: max bands × lines per band,
+// the smaller of 50 Hz (0x3A0E, 0x3A08/09) and 60 Hz (0x3A0D, 0x3A0A/0B). 0 = couldn't read.
+static int aeBandCap(sensor_t* s) {
+    int step50 = s->get_reg(s, 0x3A08, 0xFFFF), max50 = s->get_reg(s, 0x3A0E, 0xFF);
+    int step60 = s->get_reg(s, 0x3A0A, 0xFFFF), max60 = s->get_reg(s, 0x3A0D, 0xFF);
+    if (step50 <= 0 || max50 <= 0 || step60 <= 0 || max60 <= 0) return 0;
+    return min((step50 & 0x3FF) * max50, (step60 & 0x3FF) * max60);
+}
+
 // Viewfinder exposure: sensor AEC/AGC always on + windows according to EV.
 static void vfApplyExposure() {
     sensor_t* s = esp_camera_sensor_get();
@@ -601,7 +610,11 @@ bool initCamera(pixformat_t fmt, framesize_t size, uint8_t quality, uint8_t fbCo
         // The sensor starts from scratch after every init (photo, and every return from the menu to
         // the viewfinder). AE and AWB are seeded with the last measurement so the first half second
         // doesn't look green and blown out while they converge.
-        s->set_aec_value(s, vfAecValue);
+        // Exposure stays below the band cap: seeded at the cap or above, the AE
+        // switches to night mode and climbs to the multi-frame ceiling even with plenty of light. In HD those
+        // blown-out frames don't fit in the JPEG buffer and the viewfinder is left without an image.
+        int cap = aeBandCap(s);
+        s->set_aec_value(s, cap > 1 ? min(vfAecValue, cap - 1) : vfAecValue);
         s->set_agc_gain(s, vfAgcGain);
         if (awbSaved) for (int i = 0; i < 6; i++) s->set_reg(s, 0x3400 + i, 0xFF, awbGains[i]);
         vfApplyExposure();   // sensor AEC/AGC + windows according to EV, in viewfinder and photo
