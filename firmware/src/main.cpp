@@ -1024,7 +1024,8 @@ static void storeTask(void*) {
 // takePhoto's effects on core 0 while core 1 animates, and then compression and saving
 // in the same task. Same priority as the loop: the half of the effects that fxProcess sends to
 // core 1 shares time with the animation, which is almost always in delay(). Its own JPEGDEC
-// lets the raw photo's preview be decoded at the same time with _jpeg. photoBuf belongs only to this task.
+// lets the raw photo's preview be decoded at the same time with _jpeg. photoBuf isn't replaced or
+// freed while it runs.
 static JPEGDEC fxJpeg;
 static struct {
     nxo::FxImage* out; float gf, scale; bool ok; uint32_t ms;

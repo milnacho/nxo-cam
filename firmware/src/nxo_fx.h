@@ -4,17 +4,19 @@
 // aberration (R to the right, B to the left), pixel sort by luminance band with no
 // length cap (the whole column melts) and low resolution enlarged to blocks.
 //
-// The pipeline works at half the JPEG resolution (1024x768 → 512x384) and at the
-// end enlarges ×2 by nearest neighbor: gives the references' blockiness and divides by
-// four the processing time. Order: color → sort → 8-bit → chromatic aberration (last, so that
-// the red/cyan edges are not erased by the sort or the per-block average).
+// The pipeline works at half the JPEG resolution (1024x768 → 512x384), which
+// divides the processing time by four. With scale 1 it enlarges ×2 at the end by nearest
+// neighbor: this gives the references' blockiness. With scale > 1 (HD, 2560x1920 → 1280x960) it doesn't
+// enlarge: the look's measures are already multiplied by scale. Order: color → sort →
+// 8-bit → chromatic aberration (last, so the red/cyan edges are not erased by the sort or the
+// per-block average).
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
 
 class JPEGDEC;
 
-// The PC harness detects it to build against the old signature (without scale) and the new one.
+// Lets the PC harness also build against nxo_fx revisions without the scale parameter.
 #define NXO_FX_HAS_SCALE 1
 
 namespace nxo {
@@ -36,7 +38,7 @@ struct FxSettings {
 
 // Pure core: rgb is RGB888 (R,G,B) of w×h, modified in place. gf = intensity 0..1.
 // No Arduino dependencies: also built on the PC to preview it before flashing.
-// scale = 1 is the usual half resolution; higher enlarges the measures (aberration, block
+// scale = 1 keeps the measures for the half resolution of 1024x768 (512x384); higher enlarges the measures (aberration, block
 // 8-bit, streak thickness) so the look appears the same in a larger image.
 void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool sortVertical, float scale);
 

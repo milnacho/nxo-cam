@@ -61,7 +61,7 @@ static void fxRunSplit(FxBandFn fn, void* ctx, int n) {
 #endif
 
 // Work buffer for the sorts and chromaAb (L = longer side; the sort uses out 3L, key L and
-// perm 4L ints), one per half because both run at the same time.
+// perm L ints = 4L bytes), one per half because both run at the same time.
 struct FxScratch {
     uint8_t* buf;
     size_t   half;
@@ -211,7 +211,7 @@ static void sortSpan(uint8_t* line, const uint8_t* key, uint8_t* out, int a, int
 
 // With scale > 1 the sort works in groups of g lines that share a single permutation
 // (key = the group's average luma): the streak keeps its thickness in a larger
-// image instead of thinning to 1 px. With g = 1 it's the usual sort, line by line.
+// image instead of thinning to 1 px. With g = 1 each line is sorted with its own permutation.
 static void pixelSort(uint8_t* rgb, int w, int h, float gf, bool vertical, float scale, const FxScratch& scr) {
     // Band: LOW leaves only the midtones (50..205), HIGH almost everything (20..235).
     // Very dark and very bright areas stay still and are what cuts the streaks.
