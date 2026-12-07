@@ -60,8 +60,8 @@ static void fxRunSplit(FxBandFn fn, void* ctx, int n) {
 }
 #endif
 
-// Work buffer for the sorts and chromaAb (line + out of 3 bytes each + key, L = longer
-// side), one per half because both run at the same time.
+// Work buffer for the sorts and chromaAb (L = longer side; the sort uses out 3L, key L and
+// perm 4L ints), one per half because both run at the same time.
 struct FxScratch {
     uint8_t* buf;
     size_t   half;
@@ -173,8 +173,10 @@ static void grade(uint8_t* rgb, int w, int h, const FxSettings& s, float gf) {
 }
 
 // ── chromatic aberration: R shifts right, B shifts left ─────────────
-static void chromaAb(uint8_t* rgb, int w, int h, float gf, const FxScratch& scr) {
-    const int k = 3 + (int)(gf * 6.0f);           // 3..9 px at half resolution = 6..18 in the photo (~1% of the width, like the references)
+static void chromaAb(uint8_t* rgb, int w, int h, float gf, float scale, const FxScratch& scr) {
+    // 3..9 px at half resolution = 6..18 in the photo (~1% of the width, like the references);
+    // scale brings the measure to an image larger than that half.
+    const int k = (int)((3 + (int)(gf * 6.0f)) * scale + 0.5f);
     struct Ctx { uint8_t* rgb; int w, k; const FxScratch& scr; } c = { rgb, w, k, scr };
     fxRunSplit([](void* cp, int y0, int y1) {
         const Ctx& c = *(const Ctx*)cp;
@@ -195,8 +197,7 @@ static void chromaAb(uint8_t* rgb, int w, int h, float gf, const FxScratch& scr)
 }
 
 // ── pixel sort: contiguous spans with luma within [lo,hi], sorted by luma ──
-// Counting sort per span (256 buckets): linear, no qsort. The line is gathered into a
-// contiguous buffer so rows and columns share the same code.
+// Counting sort per span (256 buckets): linear, no qsort.
 static void sortSpan(uint8_t* line, const uint8_t* key, uint8_t* out, int a, int b) {
     int hist[257]; memset(hist, 0, sizeof(hist));
     for (int j = a; j < b; j++) hist[key[j] + 1]++;
@@ -208,44 +209,54 @@ static void sortSpan(uint8_t* line, const uint8_t* key, uint8_t* out, int a, int
     memcpy(line + a * 3, out, (size_t)(b - a) * 3);
 }
 
-static void sortLine(uint8_t* line, uint8_t* key, uint8_t* out, int L, int lo, int hi) {
-    for (int i = 0; i < L; i++) key[i] = (uint8_t)luma(line + i * 3);
-    int i = 0;
-    while (i < L) {
-        if (key[i] < lo || key[i] > hi) { i++; continue; }
-        int a = i;
-        while (i < L && key[i] >= lo && key[i] <= hi) i++;
-        if (i - a >= 4) sortSpan(line, key, out, a, i);
-    }
-}
-
-static void pixelSort(uint8_t* rgb, int w, int h, float gf, bool vertical, const FxScratch& scr) {
+// With scale > 1 the sort works in groups of g lines that share a single permutation
+// (key = the group's average luma): the streak keeps its thickness in a larger
+// image instead of thinning to 1 px. With g = 1 it's the usual sort, line by line.
+static void pixelSort(uint8_t* rgb, int w, int h, float gf, bool vertical, float scale, const FxScratch& scr) {
     // Band: LOW leaves only the midtones (50..205), HIGH almost everything (20..235).
     // Very dark and very bright areas stay still and are what cuts the streaks.
     const int lo = 50 - (int)(gf * 30.0f);
     const int hi = 205 + (int)(gf * 30.0f);
-    struct Ctx { uint8_t* rgb; int w, h, lo, hi; bool vertical; const FxScratch& scr; } c = { rgb, w, h, lo, hi, vertical, scr };
-    fxRunSplit([](void* cp, int n0, int n1) {               // rows in H, columns in V
+    int g = (int)(scale + 0.5f); if (g < 1) g = 1;
+    const int lines = vertical ? w : h;
+    struct Ctx { uint8_t* rgb; int w, h, lines, g, lo, hi; bool vertical; const FxScratch& scr; } c = { rgb, w, h, lines, g, lo, hi, vertical, scr };
+    // Groups are split, not lines: no group gets divided between the two cores.
+    fxRunSplit([](void* cp, int u0, int u1) {
         const Ctx& c = *(const Ctx*)cp;
-        const int w = c.w, h = c.h;
-        const int L = c.vertical ? h : w;
-        uint8_t* line = c.scr.forBand(n0);      // L*3
-        uint8_t* out  = line + (size_t)L * 3;   // L*3
-        uint8_t* key  = out + (size_t)L * 3;    // L
-        for (int n = n0; n < n1; n++) {
-            if (c.vertical) {
-                for (int y = 0; y < h; y++) memcpy(line + y * 3, c.rgb + ((size_t)y * w + n) * 3, 3);
-                sortLine(line, key, out, L, c.lo, c.hi);
-                for (int y = 0; y < h; y++) memcpy(c.rgb + ((size_t)y * w + n) * 3, line + y * 3, 3);
-            } else {
-                uint8_t* row = c.rgb + (size_t)n * w * 3;
-                memcpy(line, row, (size_t)w * 3);
-                sortLine(line, key, out, L, c.lo, c.hi);
-                memcpy(row, line, (size_t)w * 3);
+        const int L = c.vertical ? c.h : c.w;
+        uint8_t* out = c.scr.forBand(u0);                       // L*3
+        uint8_t* key = out + (size_t)L * 3;                     // L
+        int* perm = (int*)(out + (size_t)L * 4);                // L ints
+        // pixel i of line n (row in H, column in V)
+        auto at = [&](int n, int i) {
+            return c.rgb + (c.vertical ? (size_t)i * c.w + n : (size_t)n * c.w + i) * 3;
+        };
+        for (int u = u0; u < u1; u++) {
+            const int n = u * c.g;
+            const int rows = n + c.g > c.lines ? c.lines - n : c.g;
+            for (int i = 0; i < L; i++) {
+                int acc = 0;
+                for (int r = 0; r < rows; r++) acc += luma(at(n + r, i));
+                key[i] = (uint8_t)(acc / rows);
             }
-            if ((n & 31) == 31) FX_YIELD();
+            int i = 0;
+            while (i < L) {
+                if (key[i] < c.lo || key[i] > c.hi) { i++; continue; }
+                const int a = i;
+                while (i < L && key[i] >= c.lo && key[i] <= c.hi) i++;
+                if (i - a < 4) continue;
+                int hist[257]; memset(hist, 0, sizeof(hist));
+                for (int j = a; j < i; j++) hist[key[j] + 1]++;
+                for (int j = 1; j <= 256; j++) hist[j] += hist[j - 1];
+                for (int j = a; j < i; j++) perm[a + hist[key[j]]++] = j;
+                for (int r = 0; r < rows; r++) {
+                    for (int j = a; j < i; j++) memcpy(out + (j - a) * 3, at(n + r, perm[j]), 3);
+                    for (int j = a; j < i; j++) memcpy(at(n + r, j), out + (j - a) * 3, 3);
+                }
+            }
+            if ((u & 31) == 31) FX_YIELD();
         }
-    }, &c, vertical ? w : h);
+    }, &c, (lines + g - 1) / g);
 }
 
 // ── pixel sort experimental (SORT_EXP) ───────────────────────────────────────
@@ -386,8 +397,8 @@ static void sortExp(uint8_t* rgb, int w, int h, float gf, bool vertical, uint8_t
 }
 
 // ── 8-bit: per-block average + posterization ─────────────────────────────────
-static void eightBit(uint8_t* rgb, int w, int h, float gf) {
-    const int bsz = 3 + (int)(gf * 5.0f);          // 3..8 px at half resolution
+static void eightBit(uint8_t* rgb, int w, int h, float gf, float scale) {
+    const int bsz = (int)((3 + (int)(gf * 5.0f)) * scale + 0.5f);          // 3..8 px at half resolution, times scale
     const int lvl = 5 - (int)(gf * 2.0f);          // 5..3 levels per channel
     const int step = 255 / (lvl - 1);
     struct Ctx { uint8_t* rgb; int w, h, bsz, step; } c = { rgb, w, h, bsz, step };
@@ -417,21 +428,21 @@ static void eightBit(uint8_t* rgb, int w, int h, float gf) {
     }, &c, (h + bsz - 1) / bsz);
 }
 
-void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool sortVertical) {
+void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool sortVertical, float scale) {
     if (gf < 0) gf = 0; if (gf > 1) gf = 1;
     // Chromatic aberration goes LAST: before the sort it scrambled it inside each streak and the
     // 8-bit averaged it within the block; this way the red/cyan edges stay on top, like
     // in the references (also over the streaks).
     const int L = w > h ? w : h;
-    const size_t half = (size_t)L * 7;
+    const size_t half = (size_t)L * 8;
     uint8_t* tmp = (s.chroma || s.sort != SORT_OFF) ? (uint8_t*)malloc(half * 2) : nullptr;
     const FxScratch scr = { tmp, half };
     if (tmp && s.sort == SORT_EXP) sortExp(rgb, w, h, gf, sortVertical, tmp);
     if (s.sat && !s.noir) { blackPoint(rgb, w, h); grayWorld(rgb, w, h); }
     grade(rgb, w, h, s, gf);
-    if (tmp && s.sort != SORT_OFF && s.sort != SORT_EXP) pixelSort(rgb, w, h, gf, sortVertical, scr);
-    if (s.eight) eightBit(rgb, w, h, gf);
-    if (tmp && s.chroma) chromaAb(rgb, w, h, gf, scr);
+    if (tmp && s.sort != SORT_OFF && s.sort != SORT_EXP) pixelSort(rgb, w, h, gf, sortVertical, scale, scr);
+    if (s.eight) eightBit(rgb, w, h, gf, scale);
+    if (tmp && s.chroma) chromaAb(rgb, w, h, gf, scale, scr);
     free(tmp);
 }
 
@@ -499,8 +510,8 @@ bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s
     static uint32_t shot = 0; shot++;
     bool vertical = (s.sort == SORT_V) || (s.sort == SORT_EXP) || (s.sort == SORT_ALT && (shot & 1));
     uint32_t t0 = millis();
-    fxProcess(rgb, w, h, s, gf, vertical);
-    out = { rgb, w, h, fullW, fullH, s, gf, vertical, t0, millis() - t0 };
+    fxProcess(rgb, w, h, s, gf, vertical, 1.0f);
+    out = { rgb, w, h, fullW, fullH, s, gf, 1.0f, vertical, t0, millis() - t0 };
     return true;
 }
 

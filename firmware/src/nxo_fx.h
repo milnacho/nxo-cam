@@ -14,6 +14,9 @@
 
 class JPEGDEC;
 
+// The PC harness detects it to build against the old signature (without scale) and the new one.
+#define NXO_FX_HAS_SCALE 1
+
 namespace nxo {
 
 // EXP: experimental pixel sort (vertical) to iterate on approaches without touching H/V/ALT
@@ -33,7 +36,9 @@ struct FxSettings {
 
 // Pure core: rgb is RGB888 (R,G,B) of w×h, modified in place. gf = intensity 0..1.
 // No Arduino dependencies: also built on the PC to preview it before flashing.
-void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool sortVertical);
+// scale = 1 is the usual half resolution; higher enlarges the measures (aberration, block
+// 8-bit, streak thickness) so the look appears the same in a larger image.
+void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool sortVertical, float scale);
 
 // Photo already processed at half resolution, waiting to be enlarged ×2 and recompressed.
 struct FxImage {
@@ -41,6 +46,7 @@ struct FxImage {
     int        w = 0, h = 0, fullW = 0, fullH = 0;
     FxSettings s;
     float      gf = 0;
+    float      scale = 1.0f;
     bool       vertical = false;
     uint32_t   t0 = 0, tFx = 0;        // for the log
 };
