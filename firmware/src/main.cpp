@@ -738,15 +738,21 @@ void setupWebServer() {
 
 // ─── SD ──────────────────────────────────────────────────────────────────────
 
-// note goes in as a COM segment (FF FE) right after the SOI: any JPEG reader
-// ignores it and exiftool / PIL show it.
-bool saveToSD(const uint8_t* buf, size_t len, char* nameOut, const char* note = nullptr) {
-    if (!sdOK) return false;
+// Next free photo number; 0 if there's no SD.
+static int nextPhotoNumber() {
+    if (!sdOK) return 0;
+    char name[32];
     do {
         photoCount++;
-        sprintf(nameOut, "/PHOTO_%04d.JPG", photoCount);
-    } while (SD_MMC.exists(nameOut) && photoCount < 9999);
-    File f = SD_MMC.open(nameOut, FILE_WRITE);
+        sprintf(name, "/PHOTO_%04d.JPG", photoCount);
+    } while (SD_MMC.exists(name) && photoCount < 9999);
+    return photoCount;
+}
+
+// note goes in as a COM segment (FF FE) right after the SOI: any JPEG reader
+// ignores it and exiftool / PIL show it.
+static bool writeJpeg(const char* path, const uint8_t* buf, size_t len, const char* note) {
+    File f = SD_MMC.open(path, FILE_WRITE);
     if (!f) return false;
     size_t noteLen = note ? strlen(note) : 0;
     if (noteLen && len > 2 && buf[0] == 0xFF && buf[1] == 0xD8) {
@@ -963,7 +969,9 @@ static SemaphoreHandle_t sdDone;
 
 static void storePhoto() {
     if (sdFx) { nxo::fxEncode(*sdFx, &photoBuf, &photoLen); sdFx = nullptr; }
-    sdSaved = saveToSD(photoBuf, photoLen, sdFilename, sdNote);
+    int n = nextPhotoNumber();
+    if (n) sprintf(sdFilename, "/PHOTO_%04d.JPG", n);
+    sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
 }
 
 static void storeTask(void*) {
