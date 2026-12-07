@@ -1,6 +1,8 @@
 // nxo_gallery_page.h — web gallery. The page is static and requests the list from /api/photos
 // (JSON); the camera doesn't build HTML per photo. Full-screen viewer with swipe or arrows,
 // with edit, rotate (POST /api/rotate) and delete (POST /api/delete) with undo.
+// An HD photo with effects has its 5 MP original beside it (PHOTO_NNNN_O.JPG): it doesn't get
+// its own card; it's downloaded with ORIGINAL from the viewer and deleted and rotated with the photo.
 #pragma once
 #include <pgmspace.h>
 
@@ -32,7 +34,8 @@ h1{color:var(--m);font-size:15px;letter-spacing:3px;font-weight:normal}
 #pos{position:fixed;top:16px;left:12px;color:var(--m);font-size:11px}
 #close{position:fixed;top:6px;right:8px;color:var(--m);font-size:22px;padding:8px;cursor:pointer}
 #tools{display:flex;justify-content:center;gap:6px;padding:8px 10px 12px;border-top:1px solid var(--d)}
-#tools b,#tools a{border:1px solid var(--d);color:var(--m);padding:7px 14px;font-weight:normal;cursor:pointer;user-select:none;text-decoration:none}
+#tools b,#tools a{border:1px solid var(--d);color:var(--m);padding:7px 14px;font-weight:normal;cursor:pointer;user-select:none;text-decoration:none;white-space:nowrap}
+@media (max-width:420px){#tools{gap:4px}#tools b,#tools a{padding:7px 6px}}
 #tools b:active,#tools a:active{background:var(--d)}
 .portal .save{display:none}
 #tools .del{color:var(--y)}
@@ -48,7 +51,7 @@ h1{color:var(--m);font-size:15px;letter-spacing:3px;font-weight:normal}
 <div id="view"><span id="pos"></span><span id="close">&#10005;</span>
  <div id="hold">HOLD THE PHOTO OR TAP SAVE</div>
  <div id="stage"><img id="big" alt=""></div>
- <div id="tools"><a id="tSave" class="save">&#8595; SAVE</a><b id="tEdit">&#9998; EDIT</b><b id="tRot">&#8635; ROTATE</b><b id="tDel" class="del">&#10005; DELETE</b></div>
+ <div id="tools"><a id="tSave" class="save">&#8595; SAVE</a><a id="tOrig" class="save">&#8595; ORIGINAL</a><b id="tEdit">&#9998; EDIT</b><b id="tRot">&#8635; ROTATE</b><b id="tDel" class="del">&#10005; DELETE</b></div>
 </div>
 <div id="toast"><span id="toastMsg"></span><b id="undo">UNDO</b></div>
 <script>
@@ -64,6 +67,9 @@ const ver={};                                   // name -> version, to bypass th
 const UNDO_MS=4000;
 const isSd=src=>src.startsWith('/sd/'), nameOf=src=>src.slice(4);
 const url=src=>ver[src]?src+'?v='+ver[src]:src;
+const ORIG=/_O\.JPG$/i, origs=new Set();      // names of the originals present on the SD
+const origName=name=>name.replace(/\.JPG$/i,'_O.JPG');
+const origOf=src=>isSd(src)&&origs.has(origName(nameOf(src)))?'/sd/'+origName(nameOf(src)):null;
 
 function card(src,label,edit,removable){
   return `<div class="card${removable?'':' ram'}" data-src="${src}">`+
@@ -81,10 +87,12 @@ async function load(){
   let list;
   try{ list=await (await fetch('/api/photos')).json(); }
   catch(_){ $('#grid').innerHTML='<div class="empty">CAMERA NOT RESPONDING</div>'; return; }
-  total=list.photos.length;
+  origs.clear(); list.photos.filter(n=>ORIG.test(n)).forEach(n=>origs.add(n));
+  const photos=list.photos.filter(n=>!ORIG.test(n));
+  total=photos.length;
   if(list.sd) setCount(); else $('#count').textContent='no SD card';
   let html=list.ram?card('/photo','last photo','/editor?ram=1',false):'';
-  html+=list.photos.map(n=>card('/sd/'+n,n,editUrl('/sd/'+n),true)).join('');
+  html+=photos.map(n=>card('/sd/'+n,n,editUrl('/sd/'+n),true)).join('');
   $('#grid').innerHTML=html||'<div class="empty">NO PHOTOS YET</div>';
 }
 const cardOf=src=>[...document.querySelectorAll('.card')].find(c=>c.dataset.src===src);
@@ -96,6 +104,8 @@ function show(){
   $('#pos').textContent=(at+1)+'/'+shots.length;
   $('#tRot').hidden=$('#tDel').hidden=!isSd(src);
   $('#tSave').href=url(src); $('#tSave').download=dlName(src);
+  const o=origOf(src); $('#tOrig').hidden=!o;
+  if(o){ $('#tOrig').href=url(o); $('#tOrig').download=dlName(o); }
   $('#hold').textContent=portal?'TO SAVE, OPEN 192.168.4.1/gallery IN YOUR BROWSER':'HOLD THE PHOTO OR TAP SAVE';
   if(shots[at+1]) new Image().src=url(shots[at+1]);
 }
@@ -132,12 +142,13 @@ $('#tDel').onclick=()=>delCurrent();
 let queue=Promise.resolve(), last=null, toastTimer=0;
 const pending=new Map();                        // name -> timer
 function send(name){ queue=queue.then(()=>fetch('/api/delete?name='+encodeURIComponent(name),{method:'POST'})).then(r=>{ if(!r.ok) throw 0; }).catch(()=>{ toast('DELETE FAILED: '+name,false); }); }
+const withOrig=name=>origs.has(origName(name))?[name,origName(name)]:[name];
 function remove(src){
   const c=cardOf(src); if(!c) return;
   const name=nameOf(src);
   last={src,card:c,next:c.nextSibling};
   c.remove(); total--; setCount();
-  pending.set(name,setTimeout(()=>{ pending.delete(name); send(name); },UNDO_MS));
+  pending.set(name,setTimeout(()=>{ pending.delete(name); withOrig(name).forEach(send); },UNDO_MS));
   toast('DELETED '+name,true);
 }
 function undo(){
@@ -164,7 +175,7 @@ function delCurrent(){
   show();
 }
 // If the page is closed early, pending deletions still go through.
-window.addEventListener('pagehide',()=>{ for(const [name,t] of pending){ clearTimeout(t); navigator.sendBeacon('/api/delete?name='+encodeURIComponent(name)); } pending.clear(); });
+window.addEventListener('pagehide',()=>{ for(const [name,t] of pending){ clearTimeout(t); withOrig(name).forEach(n=>navigator.sendBeacon('/api/delete?name='+encodeURIComponent(n))); } pending.clear(); });
 
 // Rotate: the camera marks the orientation in the JPEG (no recompression); here we just reload.
 let rotating=false;
@@ -177,6 +188,13 @@ async function rotCurrent(){
     ver[src]=Date.now();
     const c=cardOf(src); if(c) c.querySelector('img').src=url(src);
     if(shots[at]===src) $('#big').src=url(src);
+    const o=origOf(src);
+    if(o){
+      const ro=await fetch('/api/rotate?name='+encodeURIComponent(nameOf(o)),{method:'POST'});
+      if(!ro.ok) throw 0;
+      ver[o]=ver[src];
+      if(shots[at]===src) $('#tOrig').href=url(o);
+    }
   }catch(_){ toast('ROTATE FAILED',false); }
   rotating=false; $('#tRot').innerHTML='&#8635; ROTATE';
 }

@@ -491,7 +491,7 @@ static size_t jpgSinkWrite(void* arg, size_t index, const void* data, size_t len
     return len;
 }
 
-bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s, float gf, FxImage& out) {
+bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s, float gf, float scale, FxImage& out) {
     if (!buf || !len || !s.any()) return false;
     if (!dec.openRAM(buf, (int)len, decCallback)) return false;
     const int fullW = dec.getWidth(), fullH = dec.getHeight();
@@ -510,8 +510,8 @@ bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s
     static uint32_t shot = 0; shot++;
     bool vertical = (s.sort == SORT_V) || (s.sort == SORT_EXP) || (s.sort == SORT_ALT && (shot & 1));
     uint32_t t0 = millis();
-    fxProcess(rgb, w, h, s, gf, vertical, 1.0f);
-    out = { rgb, w, h, fullW, fullH, s, gf, 1.0f, vertical, t0, millis() - t0 };
+    fxProcess(rgb, w, h, s, gf, vertical, scale);
+    out = { rgb, w, h, fullW, fullH, s, gf, scale, vertical, t0, millis() - t0 };
     return true;
 }
 
@@ -520,29 +520,38 @@ bool fxEncode(FxImage& img, uint8_t** pbuf, size_t* plen) {
     const int w = img.w, fullW = img.fullW, fullH = img.fullH;
     const FxSettings& s = img.s;
 
-    // ×2 nearest neighbor to the original size. fmt2jpg expects BGR888 (R and B swapped).
-    const int W2 = fullW, H2 = fullH;
-    uint8_t* big = (uint8_t*)ps_malloc((size_t)W2 * H2 * 3);
-    if (!big) { free(rgb); return false; }
-    const size_t rowBytes = (size_t)W2 * 3;
-    for (int y = 0; y < H2; y += 2) {
-        const uint8_t* src = rgb + (size_t)(y >> 1) * w * 3;
-        uint8_t* dst = big + (size_t)y * rowBytes;
-        for (int x = 0; x < W2; x += 2, src += 3, dst += 6) {
-            dst[0] = dst[3] = src[2];        // BGR888 and horizontal duplication in one go
-            dst[1] = dst[4] = src[1];
-            dst[2] = dst[5] = src[0];
+    uint8_t* big;
+    int W2, H2;
+    if (img.scale > 1.0f) {
+        // fmt2jpg expects BGR888 (R and B swapped): they are flipped in place, without another 3.7 MB copy.
+        big = rgb; W2 = w; H2 = img.h;
+        uint8_t* p = big;
+        for (size_t i = 0, n = (size_t)W2 * H2; i < n; i++, p += 3) { uint8_t t = p[0]; p[0] = p[2]; p[2] = t; }
+    } else {
+        // ×2 nearest neighbor to the original size. fmt2jpg expects BGR888 (R and B swapped).
+        W2 = fullW; H2 = fullH;
+        big = (uint8_t*)ps_malloc((size_t)W2 * H2 * 3);
+        if (!big) { free(rgb); return false; }
+        const size_t rowBytes = (size_t)W2 * 3;
+        for (int y = 0; y < H2; y += 2) {
+            const uint8_t* src = rgb + (size_t)(y >> 1) * w * 3;
+            uint8_t* dst = big + (size_t)y * rowBytes;
+            for (int x = 0; x < W2; x += 2, src += 3, dst += 6) {
+                dst[0] = dst[3] = src[2];        // BGR888 and horizontal duplication in one go
+                dst[1] = dst[4] = src[1];
+                dst[2] = dst[5] = src[0];
+            }
+            // the odd row is identical to the even one: copying it is much cheaper
+            if (y + 1 < H2) memcpy(big + (size_t)(y + 1) * rowBytes, big + (size_t)y * rowBytes, rowBytes);
+            if ((y & 63) == 62) FX_YIELD();
         }
-        // the odd row is identical to the even one: copying it is much cheaper
-        if (y + 1 < H2) memcpy(big + (size_t)(y + 1) * rowBytes, big + (size_t)y * rowBytes, rowBytes);
-        if ((y & 63) == 62) FX_YIELD();
+        free(rgb);
     }
-    free(rgb);
 
     // fmt2jpg (without _cb) has an internal cap of 128 KB and silently truncates the JPEG:
     // at q90 a 1024x768 exceeds it. With the callback we collect it in PSRAM with no limit.
     JpgSink sink;
-    sink.cap = (size_t)W2 * H2 / 2;                     // 384 KB: plenty for q90 and grows if needed
+    sink.cap = (size_t)W2 * H2 / 2;                     // 384 KB at 1024x768: plenty for q90 and grows if needed
     sink.buf = (uint8_t*)ps_malloc(sink.cap);
     bool ok = false;
     if (sink.buf && fmt2jpg_cb(big, (size_t)W2 * H2 * 3, W2, H2, PIXFORMAT_RGB888, 90, jpgSinkWrite, &sink) && !sink.fail) {

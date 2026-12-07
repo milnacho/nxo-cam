@@ -176,6 +176,9 @@ static int  leSeconds    = 0;   // 0=OFF, 3, 5, 10
 // the setting stays saved but doesn't apply.
 static bool hdMode = false;
 static bool hdActive() { return hdMode && leSeconds == 0; }
+// In HD the effects run at 1280x960 without the ×2 upscale: pixel measurements go ×2.5
+// (1280/512) so the look keeps the same proportion as at 1024x768.
+static const float HD_FX_SCALE = 2.5f;
 static void hdSave() {
     uiPrefs.begin("ui", false);
     uiPrefs.putBool("hd", hdMode);
@@ -964,14 +967,27 @@ static bool capPreviewFromFx(const nxo::FxImage& img) {
 static nxo::FxImage*     sdFx;
 static char              sdFilename[32];
 static char              sdNote[160];
+static int               sdNoteTail;      // where the part shared by the photo and its original starts in sdNote
 static bool              sdSaved;
 static SemaphoreHandle_t sdDone;
 
 static void storePhoto() {
-    if (sdFx) { nxo::fxEncode(*sdFx, &photoBuf, &photoLen); sdFx = nullptr; }
     int n = nextPhotoNumber();
     if (n) sprintf(sdFilename, "/PHOTO_%04d.JPG", n);
-    sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
+    // With scale > 1 the photo with effects comes out smaller than the sensor's: the original is written
+    // first as _O, before fxEncode replaces it in photoBuf.
+    char orig[32] = "";
+    if (n && sdFx && sdFx->scale > 1.0f) {
+        char note[sizeof(sdNote)];
+        snprintf(note, sizeof(note), "NXO fx=OFF%s", sdNote + sdNoteTail);
+        sprintf(orig, "/PHOTO_%04d_O.JPG", n);
+        if (!writeJpeg(orig, photoBuf, photoLen, note)) orig[0] = '\0';
+    }
+    bool look = sdFx && nxo::fxEncode(*sdFx, &photoBuf, &photoLen);
+    sdFx = nullptr;
+    // Without effects the original keeps the photo's name, so it always shows up in the galleries.
+    if (orig[0] && !look) sdSaved = SD_MMC.rename(orig, sdFilename);
+    else sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
 }
 
 static void storeTask(void*) {
@@ -986,16 +1002,16 @@ static void storeTask(void*) {
 // lets the raw photo's preview be decoded at the same time with _jpeg. photoBuf belongs only to this task.
 static JPEGDEC fxJpeg;
 static struct {
-    nxo::FxImage* out; float gf; bool ok; uint32_t ms;
+    nxo::FxImage* out; float gf, scale; bool ok; uint32_t ms;
     volatile bool done;
     bool parked, store;             // parked: waits for go to save (store) or finish
 } fxJob;
 static SemaphoreHandle_t fxGo;
-static uint32_t fxExpectMs = 1500;  // how long the effects task took on the previous photo
+static uint32_t fxExpectMs[2] = { 1500, 3000 };  // how long the effects task took on the previous photo, normal / HD
 
 static void fxTask(void*) {
     uint32_t t0 = millis();
-    fxJob.ok = nxo::fxDecodeProcess(fxJpeg, photoBuf, photoLen, fx, fxJob.gf, *fxJob.out);
+    fxJob.ok = nxo::fxDecodeProcess(fxJpeg, photoBuf, photoLen, fx, fxJob.gf, fxJob.scale, *fxJob.out);
     fxJob.ms = millis() - t0;
     fxJob.done = true;
     xSemaphoreTake(fxGo, portMAX_DELAY);    // finishCapture already copied the preview: fxEncode frees rgb
@@ -1024,13 +1040,14 @@ static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
     // longer than the dim timeout and would come back with the screen already off.
     blNoteActivity();
 
-    // What settings the photo was taken with, to compare later. Null fx with effects on outside HD = the look failed.
+    // What settings the photo was taken with, to compare later. Null fx with effects on = the look failed.
     static const char* LEVEL_NAME[] = { "AUTO", "LOW", "MED", "HIGH" };
     const nxo::FxSettings& s = fx ? fx->s : ::fx;
     int n = fx ? snprintf(sdNote, sizeof(sdNote), "NXO fx sort=%s%s chroma=%d sat=%d 8bit=%d noir=%d inv=%d lvl=%s gf=%.2f",
                           nxo::SORT_NAMES[s.sort], s.sort == nxo::SORT_ALT ? (fx->vertical ? ":V" : ":H") : "",
                           s.chroma, s.sat, s.eight, s.noir, s.invert, LEVEL_NAME[s.level & 3], fx->gf)
-               : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() && !hdActive() ? "FAIL" : "OFF");
+               : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() ? "FAIL" : "OFF");
+    sdNoteTail = n;
     snprintf(sdNote + n, sizeof(sdNote) - n, " aec=%d gain=%d ev=%d q=%d le=%d",
              vfAecValue, vfAgcGain, evComp, camQualityNow, leSeconds);
     Serial.printf("[NOTE] %s\n", sdNote);
@@ -1135,7 +1152,7 @@ void takeLongExposure() {
     bool hasLook = false;
     if (fx.any()) {
         nxo::capWaitPhase("FX");
-        hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, glitchFactor(), look);
+        hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, glitchFactor(), 1.0f, look);
     }
     finishCapture(hasLook ? &look : nullptr);
 }
@@ -1185,25 +1202,26 @@ void takePhoto() {
 
     // The look (nxo_fx): decodes, filters and recompresses. If it fails, the photo stays raw.
     // The effects start first; the raw photo's preview is decoded at the same time and the
-    // negative is animated until they finish. In HD there are no effects yet: the raw one is saved.
+    // negative is animated until they finish. In HD the preview comes from the viewfinder and the effects run scaled.
     nxo::FxImage look;
     bool hasLook = false;
     uint32_t animT0 = 0;
-    if (photoBuf && fx.any() && !hdActive()) {
+    if (photoBuf && fx.any()) {
+        const bool hd = hdActive();
         if (!sdDone) sdDone = xSemaphoreCreateBinary();
         if (!fxGo) fxGo = xSemaphoreCreateBinary();
-        fxJob.out = &look; fxJob.gf = glitchFactor(); fxJob.ok = false; fxJob.done = false; fxJob.store = false;
+        fxJob.out = &look; fxJob.gf = glitchFactor(); fxJob.scale = hd ? HD_FX_SCALE : 1.0f; fxJob.ok = false; fxJob.done = false; fxJob.store = false;
         fxJob.parked = sdDone && fxGo && xTaskCreatePinnedToCore(fxTask, "fx", 24576, nullptr, 1, nullptr, 0) == pdPASS;
         if (fxJob.parked) {
-            bool pv = capPreviewFromJpeg(photoBuf, photoLen);
+            bool pv = hd ? capPreviewFromVf() : capPreviewFromJpeg(photoBuf, photoLen);
             nxo::capWaitStop();                 // the reticle releases the panel
-            if (pv) { animT0 = millis(); capAnimateWhile(fxJob.done, fxExpectMs); }
+            if (pv) { animT0 = millis(); capAnimateWhile(fxJob.done, fxExpectMs[hd]); }
             else while (!fxJob.done) delay(5);
             hasLook = fxJob.ok;
-            if (hasLook) fxExpectMs = fxJob.ms;
+            if (hasLook) fxExpectMs[hd] = fxJob.ms;
         } else {
             nxo::capWaitPhase("FX");
-            hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, fxJob.gf, look);
+            hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, fxJob.gf, fxJob.scale, look);
         }
     }
 

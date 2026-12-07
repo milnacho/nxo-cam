@@ -40,7 +40,7 @@ struct FxSettings {
 // 8-bit, streak thickness) so the look appears the same in a larger image.
 void fxProcess(uint8_t* rgb, int w, int h, const FxSettings& s, float gf, bool sortVertical, float scale);
 
-// Photo already processed at half resolution, waiting to be enlarged ×2 and recompressed.
+// Photo already processed at half resolution, waiting to be recompressed (enlarged ×2 if scale is 1).
 struct FxImage {
     uint8_t*   rgb = nullptr;          // RGB888 (R,G,B) w×h in PSRAM
     int        w = 0, h = 0, fullW = 0, fullH = 0;
@@ -51,9 +51,11 @@ struct FxImage {
     uint32_t   t0 = 0, tFx = 0;        // for the log
 };
 
-// Decodes the JPEG at half resolution and applies the look. false = nothing active or something failed.
-bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s, float gf, FxImage& out);
-// Enlarges img ×2, recompresses it and replaces *pbuf. Always frees img.rgb. false = the photo is left intact.
+// Decodes the JPEG at half resolution and applies the look with measures scaled by scale.
+// false = nothing active or something failed.
+bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s, float gf, float scale, FxImage& out);
+// Recompresses img and replaces *pbuf: with scale 1 enlarged ×2 to the original size (the look's blockiness);
+// with scale > 1 at w×h, because the look is already at scale. Always frees img.rgb. false = the photo is left intact.
 bool fxEncode(FxImage& img, uint8_t** pbuf, size_t* plen);
 
 } // namespace nxo
