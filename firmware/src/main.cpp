@@ -1683,7 +1683,7 @@ static void apIdleCheck() {
 // ─── M2 menu + encoder ───────────────────────────────────────────────────────
 // Two levels: UI_TABS = the dial moves the tab; UI_PANEL = the dial
 // acts inside the panel (value, cursor). Short click enters/confirms, long
-// click goes back one level. The shutter button in the menu equals a short click.
+// click goes back one level. The shutter button returns to the viewfinder.
 
 static const int SECS_VAL[4] = { 0, 3, 5, 10 };
 static int secsIdx(int v) { for (int i = 0; i < 4; i++) if (SECS_VAL[i] == v) return i; return 0; }
@@ -1833,7 +1833,7 @@ static void menuTurn(int dir) {
     }
 }
 
-// Short click (encoder or shutter button)
+// Short click on the encoder
 static void menuClick() {
     using namespace nxo;
     if (uiMode == UI_PHOTOS) return;
