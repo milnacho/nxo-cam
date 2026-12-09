@@ -28,7 +28,7 @@ run_case() { # sample sort gf vertical flags
   else echo "DIFFERENT: $(basename "$m") sort=$2 gf=$3 vertical=$4 flags=$5"; exit 1; fi
 }
 for m in "$tmp"/m/*.rgb; do
-  for sort in 0 1 2 3; do
+  for sort in 0 1 2; do
     for gf in 0.05 0.6 0.92; do
       run_case "$m" $sort $gf $([ "$sort" = 2 ] && echo 1 || echo 0) cs
     done

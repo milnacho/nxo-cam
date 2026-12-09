@@ -16,7 +16,7 @@
 
 namespace nxo {
 
-const char* const SORT_NAMES[SORT_MODES] = { "OFF", "H", "V", "ALT", "EXP" };
+const char* const SORT_NAMES[SORT_MODES] = { "OFF", "H", "V", "EXP" };
 
 static inline uint8_t clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : (uint8_t)v); }
 static inline int luma(const uint8_t* p) { return (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8; }
@@ -260,7 +260,7 @@ static void pixelSort(uint8_t* rgb, int w, int h, float gf, bool vertical, float
 }
 
 // ── pixel sort experimental (SORT_EXP) ───────────────────────────────────────
-// Test bench for trying approaches without touching H/V/ALT. Today: mask = adaptive luma band
+// Test bench for trying approaches without touching H/V. Today: mask = adaptive luma band
 // (percentiles of the photo itself, even coverage at any exposure) ∩ areas without
 // strong edges (streaks start at contours), cleaned with opening and closing so
 // that noise doesn't fray it. Spans are cut to a random length, but neighboring
@@ -507,8 +507,7 @@ bool fxDecodeProcess(JPEGDEC& dec, uint8_t* buf, size_t len, const FxSettings& s
     dec.close();
     g_dec = nullptr;
 
-    static uint32_t shot = 0; shot++;
-    bool vertical = (s.sort == SORT_V) || (s.sort == SORT_EXP) || (s.sort == SORT_ALT && (shot & 1));
+    bool vertical = (s.sort == SORT_V) || (s.sort == SORT_EXP);
     uint32_t t0 = millis();
     fxProcess(rgb, w, h, s, gf, vertical, scale);
     out = { rgb, w, h, fullW, fullH, s, gf, scale, vertical, t0, millis() - t0 };

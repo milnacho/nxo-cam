@@ -14,7 +14,7 @@ You turn them on and mix them from the FX tab in the menu, and they stay saved w
 
 | Row | What it does to the photo |
 |---|---|
-| PIXEL SORT | Sorts whole runs of pixels by brightness: the trails. `H` horizontal, `V` vertical, `ALT` switches direction from one photo to the next, `EXP` is an experimental variant |
+| PIXEL SORT | Sorts whole runs of pixels by brightness: the trails. `H` horizontal, `V` vertical, `EXP` is an experimental variant |
 | CHROMA AB | Chromatic aberration: red shifts one way and blue the other |
 | SATURATE | Saturation and contrast cranked way up |
 | 8-BIT | Big blocks and only a few color levels |

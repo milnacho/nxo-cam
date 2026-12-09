@@ -154,7 +154,7 @@ static bool sdMounted = false;
 // or the SD photo viewer.
 enum UiMode : uint8_t { UI_VIEWFINDER, UI_TABS, UI_PANEL, UI_PHOTOS };
 
-// The photo look (nxo_fx.h). Default: pixel sort alternating H/V,
+// The photo look (nxo_fx.h). Default: horizontal pixel sort,
 // chromatic aberration and saturation. Saved to NVS on every menu change.
 static nxo::FxSettings fx;
 static void fxSave() {
@@ -1089,8 +1089,8 @@ static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
     // What settings the photo was taken with, to compare later. Null fx with effects on = the look failed.
     static const char* LEVEL_NAME[] = { "AUTO", "LOW", "MED", "HIGH" };
     const nxo::FxSettings& s = fx ? fx->s : ::fx;
-    int n = fx ? snprintf(sdNote, sizeof(sdNote), "NXO fx sort=%s%s chroma=%d sat=%d 8bit=%d noir=%d inv=%d lvl=%s gf=%.2f",
-                          nxo::SORT_NAMES[s.sort], s.sort == nxo::SORT_ALT ? (fx->vertical ? ":V" : ":H") : "",
+    int n = fx ? snprintf(sdNote, sizeof(sdNote), "NXO fx sort=%s chroma=%d sat=%d 8bit=%d noir=%d inv=%d lvl=%s gf=%.2f",
+                          nxo::SORT_NAMES[s.sort],
                           s.chroma, s.sat, s.eight, s.noir, s.invert, LEVEL_NAME[s.level & 3], fx->gf)
                : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() ? "FAIL" : "OFF");
     sdNoteTail = n;
@@ -1687,7 +1687,7 @@ static void apIdleCheck() {
 
 static const int SECS_VAL[4] = { 0, 3, 5, 10 };
 static int secsIdx(int v) { for (int i = 0; i < 4; i++) if (SECS_VAL[i] == v) return i; return 0; }
-// FX tab rows ↔ FxSettings. Row 0 (PIXEL SORT) cycles OFF/H/V/ALT, the rest are ON/OFF.
+// FX tab rows ↔ FxSettings. Row 0 (PIXEL SORT) cycles OFF/H/V/EXP, the rest are ON/OFF.
 static uint8_t fxRowGet(int i) {
     switch (i) {
         case 0: return fx.sort;

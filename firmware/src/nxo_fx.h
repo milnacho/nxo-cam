@@ -21,8 +21,8 @@ class JPEGDEC;
 
 namespace nxo {
 
-// EXP: experimental pixel sort (vertical) to iterate on approaches without touching H/V/ALT
-enum SortMode : uint8_t { SORT_OFF = 0, SORT_H, SORT_V, SORT_ALT, SORT_EXP, SORT_MODES };
+// EXP: experimental pixel sort (vertical) to iterate on approaches without touching H/V
+enum SortMode : uint8_t { SORT_OFF = 0, SORT_H, SORT_V, SORT_EXP, SORT_MODES };
 extern const char* const SORT_NAMES[SORT_MODES];   // values of the PIXEL SORT row and of the log
 
 struct FxSettings {

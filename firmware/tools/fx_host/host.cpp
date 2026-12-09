@@ -1,6 +1,6 @@
 // PC harness: applies nxo::fxProcess to a raw RGB file to compare pipeline versions.
 // Usage: host in.rgb w h out.rgb sort gf vertical [scale] [flags]
-//   sort = 0 OFF, 1 H, 2 V, 3 ALT; flags = letters from: c(hroma) s(at) e(ight) n(oir) i(nvert),
+//   sort = 0 OFF, 1 H, 2 V, 3 EXP; flags = letters from: c(hroma) s(at) e(ight) n(oir) i(nvert),
 //   default "cs" (those of FxSettings). scale defaults to 1; the old signature (without scale) ignores it.
 #include "nxo_fx.h"
 #include <cstdio>
