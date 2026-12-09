@@ -1,39 +1,66 @@
 # NXO Glitch Cam (NGC)
 
-A pocket digital camera that glitches photos as you take them: pixel sort, chromatic aberration, 8-bit. It's an ESP32-S3 with an OV5640 sensor and a 2" screen, with a WiFi gallery for getting photos onto your phone with no cables or apps. The enclosure is parametric and 3D-printable.
+A pocket camera that ruins your photos on purpose. Press the shutter and the photo comes out already glitched: saturated colors, red and blue edges knocked out of line, pixel trails melting off to one side. You pick the effects on the camera with a knob, before you shoot.
 
-The NGC is the first model in the NXO line.
+Inside there's an ESP32-S3 with a 5 MP OV5640 sensor and a 2" screen, in a 3D-printed enclosure (the body is 68 × 98 × 28 mm). Photos go to a microSD card and over to your phone by WiFi, no cables or apps needed. The parts come to about € 25.
+
+The NGC is the first model in the NXO line, and it's made for you to build: the firmware, the enclosure and the parts list are all here. Change whatever you like and add your own effects. Take it out on the street and have fun.
 
 ![NXO Glitch Cam](case/build/render/spin.gif)
 
+## Effects
+
+You turn them on and mix them from the FX tab in the menu, and they stay saved when you power off.
+
+| Row | What it does to the photo |
+|---|---|
+| PIXEL SORT | Sorts whole runs of pixels by brightness: the trails. `H` horizontal, `V` vertical, `ALT` switches direction from one photo to the next, `EXP` is an experimental variant |
+| CHROMA AB | Chromatic aberration: red shifts one way and blue the other |
+| SATURATE | Saturation and contrast cranked way up |
+| 8-BIT | Big blocks and only a few color levels |
+| NOIR | Hard-contrast black and white (overrides SATURATE) |
+| INVERT | Negative |
+| INTENSITY | `LOW`, `MED` and `HIGH` are fixed. In `AUTO`, the less light there is, the harder the effect hits |
+
+A regular photo is 1024×768. The effects work at half that resolution and then scale back up 2×, so the chunky pixels are part of the look.
+
+With **HD** on (SET tab), the viewfinder and the photo go up to 2560×1920. If any effects are on, two files are saved: the photo with effects at 1280×960, with finer detail, and the untouched 5 MP original (`PHOTO_0001_O.JPG`). The tradeoff is a much slower viewfinder.
+
+There's also a long exposure of 3, 5 or 10 seconds (it stacks frames and develops the average, always at 1024×768) and a timer with the same delays, counting down on the screen and on the LED for selfies.
+
 ## Usage
 
-| Control | Viewfinder | Menu |
+| Control | In the viewfinder | In the menu |
 |---|---|---|
 | Shutter | Takes the photo (with the timer, if it's on) | Back to the viewfinder |
-| Knob, turn | Exposure (EV ±3) | Moves between tabs / rows |
+| Knob, turn | Exposure (EV ±3) | Moves between tabs and rows |
 | Knob, click | Opens the menu | Enters / changes the value |
 | Knob, long click | — | Goes back one level |
 
-Menu:
-
 ![Menu](case/build/render/menu.gif)
 
-- **FX**: pixel sort, chroma, saturation, 8-bit, noir, invert and intensity. Saved when you power off.
-- **SET**: long exposure and timer (both reset to OFF at power-on) and screen brightness.
-- **GAL**: starts the `NXO-CAM` network and shows a QR code to join it.
+- **FX**: the effects above.
+- **SET**: long exposure and timer (both reset to OFF at power-on), HD and screen brightness.
+- **GAL**: `VIEW PHOTOS` browses the photos on the SD card on the camera's screen; `WIFI` sends them to your phone.
 - **EXIT**: back to the viewfinder.
+
+After each photo the LED blinks twice: green if it made it to the SD card, red if it couldn't be saved.
 
 ### Getting photos onto your phone
 
-1. Menu → **GAL** → scan the QR code with your phone's camera.
-2. Tap the **"Sign in to network"** notification (on iPhone it opens by itself).
-3. The gallery opens: tap a photo to view it and swipe to get to the next one.
-4. To save photos, open `192.168.4.1/gallery` in your browser.
+1. Menu → **GAL** → **WIFI**. The camera starts its own network, `NXO-CAM`, and shows a QR code.
+2. Scan the QR code with your phone to join, then tap the "sign in to network" notification (on iPhone it opens by itself).
+3. The gallery opens: tap a photo to see it full size and swipe to get to the next one. From there you can save, rotate, edit and delete (you get 4 seconds to undo).
 
-The network shuts off by itself after 3 minutes with no phones connected.
+If that window won't let you save, or you're on a computer, open `192.168.4.1/gallery` in your browser.
 
-## Hardware
+The editor runs on your phone and has the same effects as the camera, plus light, contrast, color, warmth, crop and rotate. It saves a copy (`_E`) to the SD card, next to the photo. Shoot clean and break it later, or break it twice.
+
+The network has no password: while it's on, anyone nearby can join. It shuts off by itself after 3 minutes with nobody connected.
+
+## Building it
+
+### Parts
 
 | Part | Model | Price |
 |---|---|---|
@@ -48,49 +75,70 @@ The network shuts off by itself after 3 minutes with no phones connected.
 | Enclosure | ~45 g of PLA | ~€ 1–1.50 |
 | **Total** | | **~€ 23–25** |
 
-Prices are what I paid (the ones marked ~ are estimates), not counting shipping or the microSD card.
+Prices are what I paid (the ones marked ~ are estimates), not counting shipping or the microSD card. The firmware is set up for a board with 16 MB of flash and PSRAM.
 
-Pins: screen `SCK 47 · SDA 45 · CS 43 · DC 14 · RST 21 · BL 44` · shutter `41` · encoder `A 1 · B 2 · SW 42` · SD `CLK 39 · CMD 38`.
+Pins: screen `SCK 47 · SDA 45 · CS 43 · DC 14 · RST 21 · BL 44` · shutter `41` · encoder `A 1 · B 2 · SW 42`. The shutter and the encoder switch to GND (the firmware uses the internal pull-ups). The camera and the microSD slot come already wired on the board.
 
-## Firmware
+### Enclosure
 
-Requires [PlatformIO](https://platformio.org/).
+![Exploded enclosure](case/build/render/4-exploded.png)
 
-```bash
-cd firmware
-pio run -t upload                 # build and flash over native USB
-pio device monitor                # logs
-```
+The STLs are in [`case/build/stl/`](case/build/stl), one per part and already oriented for printing. Each color is a separate part, so you don't need a multicolor printer. The three `usb-mount` files are the same part at three heights: use whichever one fits. It closes with the four M2 screws.
 
-USB diagnostics with [`firmware/tools/camdbg.py`](firmware/tools/camdbg.py) (needs `pyserial` and `pillow`):
-
-```bash
-python3 firmware/tools/camdbg.py /dev/cu.usbmodem2101 cmd s      # sensor status
-python3 firmware/tools/camdbg.py /dev/cu.usbmodem2101 dump vf.png # viewfinder capture
-python3 firmware/tools/camdbg.py /dev/cu.usbmodem2101 ls          # list the SD card
-```
-
-## Enclosure
-
-Generated with headless Blender from [`case/enclosure.py`](case/enclosure.py):
+The enclosure is parametric: it comes from [`case/enclosure.py`](case/enclosure.py), which runs headless in Blender (4.1 or newer). The measurements are at the top of the file. If your screen or button is different, change the number and regenerate:
 
 ```bash
 blender -b --factory-startup --python case/enclosure.py -- --render
 ```
 
-It writes to `case/build/` the `.blend`, one STL per part already oriented for printing, renders and a check report (closed meshes, collisions between parts).
+You get the `.blend`, the STLs, the renders and a report in `case/build/`. The report tells you if any mesh was left open or if two parts collide.
 
-The GIF of the spinning camera is made from that `.blend` (needs ffmpeg):
+### Firmware
+
+With [PlatformIO](https://platformio.org/) installed and the board plugged in through its native USB:
 
 ```bash
-blender -b --factory-startup --python case/spin.py
+cd firmware
+pio run -t upload      # build and flash
+pio device monitor     # logs
 ```
 
-## Structure
+## Make it yours
 
+### A new effect
+
+All the effects live in [`firmware/src/nxo_fx.cpp`](firmware/src/nxo_fx.cpp). Each one is a function that takes the image in RGB888 and an intensity `gf` from 0 to 1, and modifies the image in place. To add yours:
+
+1. A field in `FxSettings` ([`nxo_fx.h`](firmware/src/nxo_fx.h)), also added to `any()`.
+2. The function in `nxo_fx.cpp` and its call in `fxProcess`, which is where the order is decided (currently: color → pixel sort → 8-bit → aberration).
+3. The menu row: `FX_N` in [`nxo_menu.h`](firmware/src/nxo_menu.h), the name in `FX_NAMES` ([`nxo_menu.cpp`](firmware/src/nxo_menu.cpp)) and a case in `fxRowGet` / `fxRowNext` ([`main.cpp`](firmware/src/main.cpp)).
+
+If you want to try a different pixel sort, there's a shortcut: `sortExp` is already wired to the menu as `EXP` and is there for exactly that. The web editor has its own copy of the effects in JavaScript ([`nxo_editor_page.h`](firmware/src/nxo_editor_page.h)); a new effect won't show up there until you port it.
+
+You don't have to flash to see how it looks. `fxProcess` doesn't depend on Arduino and builds on your computer with the harness in [`firmware/tools/fx_host/`](firmware/tools/fx_host), which works on raw RGB (converted here with ffmpeg):
+
+```bash
+c++ -std=c++17 -O2 -DNXO_FX_HOST -Ifirmware/src \
+    firmware/tools/fx_host/host.cpp firmware/src/nxo_fx.cpp -o fx_host
+
+ffmpeg -i photo.jpg -vf scale=512:384 -f rawvideo -pix_fmt rgb24 in.rgb
+./fx_host in.rgb 512 384 out.rgb 1 0.6 0 1 cs
+ffmpeg -f rawvideo -pix_fmt rgb24 -s 512x384 -i out.rgb -vf scale=1024:768:flags=neighbor out.png
 ```
-firmware/     ESP32 code (PlatformIO)
-case/         parametric enclosure and STLs
+
+The example applies pixel sort `H` at intensity 0.6, plus chroma (`c`) and saturate (`s`). The full list of arguments is at the top of `host.cpp`, which is also where you give your effect a letter.
+
+In the same folder, `check.sh <revision>` compares byte for byte against that git revision and confirms the existing effects still give the same output.
+
+### USB diagnostics
+
+[`firmware/tools/camdbg.py`](firmware/tools/camdbg.py) talks to the camera over the serial port (it needs `pyserial` and `pillow`). The rest of the commands are listed at the top of the file.
+
+```bash
+python3 firmware/tools/camdbg.py PORT cmd s           # sensor status
+python3 firmware/tools/camdbg.py PORT dump vf.png     # viewfinder capture
+python3 firmware/tools/camdbg.py PORT jpeg photo.jpg  # download the latest photo
+python3 firmware/tools/camdbg.py PORT ls              # list the SD card
 ```
 
 ## License
