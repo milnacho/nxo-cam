@@ -92,3 +92,7 @@ blender -b --factory-startup --python case/spin.py
 firmware/     ESP32 code (PlatformIO)
 case/         parametric enclosure and STLs
 ```
+
+## License
+
+The code is [MIT](LICENSE). The enclosure design (`case/`: models, STLs and renders) is [CC BY-NC 4.0](case/LICENSE): you can share and modify it with attribution, for non-commercial use.
