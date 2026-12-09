@@ -202,18 +202,27 @@ void vfDrawStatus(Adafruit_GFX& g, const MenuModel& m, const char* wifiShort) {
     textAt(g, s, U(12) + logoWidth(lw, 2) + U(8), y + (SCREEN_H - y - 7) / 2, 1, pal.mid);
 }
 
-void vfDrawEv(Adafruit_GFX& g, int evComp) {
-    const int Y = U(196), STEP = U(42), X0 = U(34), bh = U(11) < 7 ? 7 : U(11);
-    g.fillRect(0, Y - 1, SCREEN_W, bh + 3, pal.blk);
-    for (int e = -3; e <= 3; e++) {
-        int x = X0 + (e + 3) * STEP;
-        if (e == evComp)      g.fillRect(x - U(4), Y, U(9) < 3 ? 3 : U(9), bh, evComp > 0 ? pal.wht : pal.main);
-        else if (e == 0)      g.drawRect(x - U(3), Y + 1, U(7) < 3 ? 3 : U(7), bh - 2, pal.mid);
-        else                  g.drawFastVLine(x, Y + 2, bh - 4, pal.mid);
+static int atLeast(int v, int lo) { return v < lo ? lo : v; }
+
+// EV ruler at the foot of the image: one tick per step from -3 to +3, the 0 framed and the step
+// chosen as a filled block (white if it overexposes), with the value written on the right.
+void vfDrawEv(Adafruit_GFX& g, int ev) {
+    const int top = U(196), pitch = U(42), firstX = U(34);
+    const int tall = atLeast(U(11), 7);
+    const uint16_t hot = ev > 0 ? pal.wht : pal.main;
+    g.fillRect(0, top - 1, SCREEN_W, tall + 3, pal.blk);
+    for (int slot = 0; slot < 7; slot++) {
+        const int stop = slot - 3, cx = firstX + slot * pitch;
+        if (stop == ev)
+            g.fillRect(cx - U(4), top, atLeast(U(9), 3), tall, hot);
+        else if (stop == 0)
+            g.drawRect(cx - U(3), top + 1, atLeast(U(7), 3), tall - 2, pal.mid);
+        else
+            g.drawFastVLine(cx, top + 2, tall - 4, pal.mid);
     }
-    char txt[5];
-    snprintf(txt, sizeof(txt), evComp > 0 ? "+%d" : "%d", evComp);
-    textRight(g, txt, SCREEN_W - U(6), Y + 2, 1, evComp > 0 ? pal.wht : pal.main);
+    char label[5];
+    snprintf(label, sizeof(label), "%s%d", ev > 0 ? "+" : "", ev);
+    textRight(g, label, SCREEN_W - U(6), top + 2, 1, hot);
 }
 
 // ── simple screens ──

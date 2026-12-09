@@ -8,7 +8,7 @@ Requires pyserial and pillow:  python3 -m venv .venv && .venv/bin/pip install py
                                  x REG (read, hex) | y REG VAL (write, hex) | P (take photo) | A (replay the capture animation on the last photo)
   camdbg.py PORT dump out.png   captures the viewfinder's RGB565 frame (with HUD) and saves it as PNG
   camdbg.py PORT luma [N]       logs N frames of luma/aec/gain and summarizes stability
-  camdbg.py PORT jpeg out.jpg   downloads the last photo taken (photoBuf)
+  camdbg.py PORT jpeg out.jpg   downloads the last photo taken (the one still in RAM)
   camdbg.py PORT ls             lists the files in the SD root
   camdbg.py PORT get NAME DIR   downloads /NAME from the SD into DIR (several NAMEs separated by commas)
   camdbg.py PORT listen [S]     listens for S seconds

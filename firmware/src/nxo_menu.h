@@ -50,7 +50,7 @@ int  vfVisibleH();                  // visible image rows; the status line goes 
 void vfDrawHud(Adafruit_GFX& g);    // corners + cross (over the image, every frame)
 // bottom status line: only what's active. wifiShort: nullptr = nothing
 void vfDrawStatus(Adafruit_GFX& g, const MenuModel& m, const char* wifiShort);
-void vfDrawEv(Adafruit_GFX& g, int evComp);
+void vfDrawEv(Adafruit_GFX& g, int ev);   // the viewfinder shows it only when ev != 0
 
 // ── simple screens with the same aesthetic ──
 // header + a large centered message (+ optional small second line)

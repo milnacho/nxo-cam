@@ -102,12 +102,16 @@ static void ledDone(bool ok) {
 #define HREF_GPIO_NUM    7
 #define PCLK_GPIO_NUM   13
 
-uint8_t* photoBuf   = nullptr;
-size_t   photoLen   = 0;
-bool     photoReady = false;
-int      photoCount = 0;
+// Last photo taken, in PSRAM: served by /photo and the editor even without an SD.
+struct LastShot {
+    uint8_t* jpg   = nullptr;
+    size_t   len   = 0;
+    bool     inRam = false;
+};
+static LastShot shot;
+static int photoSeq = 0;   // number of the last PHOTO_NNNN.JPG used on the SD
 
-bool wifiAP = false;  // own NXO-CAM network on
+static bool apOn = false;   // the NXO-CAM network is on
 
 // ─── Screen backlight ────────────────────────────────────────────────────────
 static unsigned long blLastActivity = 0;
@@ -144,9 +148,11 @@ static void blLoad() {
     uiPrefs.end();
     if (tftBrightness < 20) tftBrightness = 20;   // never leave the screen black
 }
-bool sdOK   = false;
+static bool sdMounted = false;
 
-enum AppState { STATE_VF, STATE_MENU, STATE_FOCUS, STATE_VIEW };   // MENU = dial moves the tab, FOCUS = dial acts on the panel, VIEW = photo viewer
+// What the dial drives: the viewfinder (EV), the tab row, the contents of a tab
+// or the SD photo viewer.
+enum UiMode : uint8_t { UI_VIEWFINDER, UI_TABS, UI_PANEL, UI_PHOTOS };
 
 // The photo look (nxo_fx.h). Default: pixel sort alternating H/V,
 // chromatic aberration and saturation. Saved to NVS on every menu change.
@@ -164,18 +170,18 @@ static void fxLoad() {
     if (fx.sort >= nxo::SORT_MODES) fx.sort = nxo::SORT_H;
     if (fx.level > 3) fx.level = 0;
 }
-static int  timerSecs  = 0;   // 0=off, 3, 5, 10
-static AppState appState     = STATE_VF;
-static uint8_t  menuTab      = 0;       // active tab of the M2 menu
+// Seconds for the menu's EXP and TIMER settings; 0 disables them.
+static int  selfTimerSecs = 0;
+static int  longExpSecs   = 0;
+static UiMode   uiMode    = UI_VIEWFINDER;
+static uint8_t  menuTab   = 0;          // active tab of the M2 menu
 static nxo::MenuModel mm;               // menu drawing model (kept in sync by syncModel)
-static bool     vfNeedsClear = true;
-
-static int  leSeconds    = 0;   // 0=OFF, 3, 5, 10
+static bool     vfRepaint = true;       // the next viewfinder frame clears the panel first (coming from another screen)
 
 // Viewfinder and photo at 2560x1920. Long exposure stacks XGA frames, so with it on
 // the setting stays saved but doesn't apply.
 static bool hdMode = false;
-static bool hdActive() { return hdMode && leSeconds == 0; }
+static bool hdActive() { return hdMode && longExpSecs == 0; }
 // In HD the effects run at 1280x960 without the ×2 upscale: pixel measurements go ×2.5
 // (1280/512) so the look keeps the same proportion as at 1024x768.
 static const float HD_FX_SCALE = 2.5f;
@@ -227,7 +233,7 @@ static inline int encStep() {
     return (a > 0) - (a < 0);
 }
 
-static int  evComp       = 0;    // exposure compensation: -3 to +3 stops
+static int  evSteps = 0;   // EV chosen with the dial in the viewfinder, in whole steps between -3 and +3
 
 // ─── Exposure ────────────────────────────────────────────────────────────────
 // The viewfinder uses the OV5640's own AEC/AGC: it adjusts every frame, without jumps, and
@@ -241,30 +247,28 @@ static int  evComp       = 0;    // exposure compensation: -3 to +3 stops
 // an anti-flicker band (295 lines at 50 Hz) the sensor delivered black frames
 // depending on the AE's previous state; with the windows that doesn't happen.
 //
-// vfAecValue/vfAgcGain are still "the current exposure": they're read from the
+// sensorExp/sensorGain are still "the current exposure": they're read from the
 // sensor registers every few frames. The photo and the FX in AUTO use them
 // as before.
-static int  vfAecValue  = 600;   // exposure lines the sensor is using
-static int  vfAgcGain   = 15;    // gain in x (1..64)
-static int  vfFrameCnt  = 0;
+static int  sensorExp  = 600;   // sensor exposure in lines
+static int  sensorGain = 15;    // sensor gain, in x (1..64)
+static int  vfFrameNo  = 0;
 static const int AEC_MAX = 1200;
 static const bool AWB_SIMPLE = true;   // false = driver's advanced AWB
 static uint8_t awbGains[6];            // 0x3400-0x3405: AWB R/G/B gains at sleep
 static bool    awbSaved = false;
 
-// Measures the frame's mean luma (big-endian RGB565). Serial diagnostics only.
-int measureLuma(const uint8_t* buf, int w, int h) {
-    uint32_t sum   = 0;
-    int      count = 0;
-    for (int i = 0; i < w * h * 2; i += 64) {
-        uint8_t hi = buf[i], lo = buf[i + 1];
-        uint8_t r = hi >> 3;
-        uint8_t g = ((hi & 0x07) << 3) | (lo >> 5);
-        uint8_t b = lo & 0x1F;
-        sum += (uint32_t)r * 54 + (uint32_t)g * 182 + (uint32_t)b * 18;
-        count++;
+// Mean luma of a big-endian RGB565 frame sampling 1 of every 32 pixels, on the scale of the
+// unexpanded channels (Rec. 709 weights ×256 over 5/6/5 bits, max ~13,700). Diagnostics only.
+static int frameLuma(const uint8_t* be565, int w, int h) {
+    const int pixels = w * h, every = 32;
+    if (pixels <= 0) return 0;
+    uint32_t acc = 0, samples = 0;
+    for (int p = 0; p < pixels; p += every, samples++) {
+        const uint16_t v = (uint16_t)((be565[2 * p] << 8) | be565[2 * p + 1]);
+        acc += 54u * (v >> 11) + 182u * ((v >> 5) & 0x3F) + 18u * (v & 0x1F);
     }
-    return count ? (int)(sum / count) : 0;
+    return (int)(acc / samples);
 }
 
 // Reads the exposure and gain the sensor is using (auto or manual).
@@ -331,7 +335,7 @@ static void vfApplyExposure() {
     s->set_exposure_ctrl(s, 1);
     s->set_gain_ctrl(s, 1);
     aeSetNightLimits();
-    aeSetTargets(evComp);
+    aeSetTargets(evSteps);
 }
 
 // ─── Serial diagnostics (USB CDC) ────────────────────────────────────────────
@@ -348,7 +352,7 @@ static void vfApplyExposure() {
 //   x REG    reads a register (hex)        y REG VAL  writes a register (hex)
 //   P        takes a photo (like the trigger)   j  dumps the last JPEG: "[JPEG] len" + bytes
 //   A        plays the capture animation (negative + develop) without taking a photo, ~4 s
-void takePhoto();
+void shoot();
 static bool  dbgDumpReq    = false;
 static bool  dbgPhotoReq   = false;
 static bool dbgAnimReq  = false;   // A: plays the capture animation without taking a photo
@@ -388,7 +392,7 @@ static void dbgPrintState(int luma) {
     sensor_t* s = esp_camera_sensor_get();
     int vts = s ? s->get_reg(s, 0x380E, 0xFFFF) : -1;
     Serial.printf("[S] aec=%d gain=%d | sensor aec=%d gain=%d vts=%d | luma=%d awb=%d ev=%d\n",
-                  vfAecValue, vfAgcGain, a, g, vts, luma, dbgAwb, evComp);
+                  sensorExp, sensorGain, a, g, vts, luma, dbgAwb, evSteps);
 }
 
 static void serialDebugPoll() {
@@ -412,16 +416,16 @@ static void serialDebugPoll() {
         case 'P': dbgPhotoReq = true; break;
         case 'A': dbgAnimReq = true; break;
         case 'D': photoDiscards = constrain(atoi(line + 1), 0, 30); Serial.printf("[D] discards=%d\n", photoDiscards); break;
-        case 'j': if (photoBuf && photoLen) {
-                      Serial.printf("[JPEG] %u\n", (unsigned)photoLen); Serial.flush();
-                      for (size_t off = 0; off < photoLen; off += 4096) {
-                          size_t n = min((size_t)4096, photoLen - off), w = 0;
-                          while (w < n) w += Serial.write(photoBuf + off + w, n - w);
+        case 'j': if (shot.jpg && shot.len) {
+                      Serial.printf("[JPEG] %u\n", (unsigned)shot.len); Serial.flush();
+                      for (size_t off = 0; off < shot.len; off += 4096) {
+                          size_t n = min((size_t)4096, shot.len - off), w = 0;
+                          while (w < n) w += Serial.write(shot.jpg + off + w, n - w);
                       }
                       Serial.flush(); Serial.print("\n[END]\n");
                   } else Serial.println("[JPEG] 0");
                   break;
-        case 'L': if (sdOK) {
+        case 'L': if (sdMounted) {
                       File root = SD_MMC.open("/");
                       for (File f = root.openNextFile(); f; f = root.openNextFile())
                           if (!f.isDirectory()) Serial.printf("[F] %s %u\n", f.name(), (unsigned)f.size());
@@ -429,7 +433,7 @@ static void serialDebugPoll() {
                   }
                   Serial.println("[LEND]");
                   break;
-        case 'F': { File f = sdOK ? SD_MMC.open(line + 1) : File();
+        case 'F': { File f = sdMounted ? SD_MMC.open(line + 1) : File();
                     if (!f || f.isDirectory()) { Serial.println("[FILE] 0"); break; }
                     Serial.printf("[FILE] %u\n", (unsigned)f.size()); Serial.flush();
                     uint8_t buf[2048];
@@ -439,7 +443,7 @@ static void serialDebugPoll() {
                     Serial.flush(); Serial.print("\n[END]\n");
                     break; }
         case 'l': dbgLumaFrames = v > 0 ? v : 40; break;
-        case 'v': evComp = constrain(v, -3, 3); vfApplyExposure(); break;
+        case 'v': evSteps = constrain(v, -3, 3); vfApplyExposure(); break;
         case 'w': dbgAwb = v != 0; if (s) { s->set_whitebal(s, dbgAwb); s->set_awb_gain(s, dbgAwb); } break;
         case 'c': if (s) s->set_contrast(s, constrain(v, -3, 3));   break;
         case 't': if (s) s->set_saturation(s, constrain(v, -4, 4)); break;
@@ -463,11 +467,11 @@ static void serialDebugPoll() {
 static void serialDebugFrame(const uint8_t* buf, int w, int h, int luma) {
     if (dbgLumaFrames > 0) {
         dbgLumaFrames--;
-        Serial.printf("[L] %d %d %d\n", luma, vfAecValue, vfAgcGain);
+        Serial.printf("[L] %d %d %d\n", luma, sensorExp, sensorGain);
     }
     if (!dbgDumpReq) return;
     dbgDumpReq = false;
-    Serial.printf("[DUMP] %u %u %d %d %d %d\n", (unsigned)w, (unsigned)h, vfAecValue, vfAgcGain, luma, dbgAwb);
+    Serial.printf("[DUMP] %u %u %d %d %d %d\n", (unsigned)w, (unsigned)h, sensorExp, sensorGain, luma, dbgAwb);
     Serial.flush();
     const size_t CH = 4096, len = (size_t)w * h * 2;
     for (size_t off = 0; off < len; off += CH) {
@@ -614,8 +618,8 @@ bool initCamera(pixformat_t fmt, framesize_t size, uint8_t quality, uint8_t fbCo
         // switches to night mode and climbs to the multi-frame ceiling even with plenty of light. In HD those
         // blown-out frames don't fit in the JPEG buffer and the viewfinder is left without an image.
         int cap = aeBandCap(s);
-        s->set_aec_value(s, cap > 1 ? min(vfAecValue, cap - 1) : vfAecValue);
-        s->set_agc_gain(s, vfAgcGain);
+        s->set_aec_value(s, cap > 1 ? min(sensorExp, cap - 1) : sensorExp);
+        s->set_agc_gain(s, sensorGain);
         if (awbSaved) for (int i = 0; i < 6; i++) s->set_reg(s, 0x3400 + i, 0xFF, awbGains[i]);
         vfApplyExposure();   // sensor AEC/AGC + windows according to EV, in viewfinder and photo
     }
@@ -670,9 +674,9 @@ static bool camWake() {
 static void syncModel();
 static const char* wifiShort();
 
-// Viewfinder HUD: corners + crosshair over the image, EV bar if active and the
-// bottom status line (outside the image: only redrawn if something changes).
-void drawViewfinderOverlay() {
+// Status line under the viewfinder image. Only the network can change it without going through the
+// menu (it turns itself off when idle), so it's redrawn when that changes.
+static void vfStatusRefresh() {
     static const char* lastW = (const char*)1;
     const char* w = wifiShort();
     if (w != lastW) { lastW = w; syncModel(); nxo::vfDrawStatus(tft, mm, w); }
@@ -680,18 +684,16 @@ void drawViewfinderOverlay() {
 
 // ─── Forward declarations ──────────────────────────────────────────────────────
 
-void handleRoot();
-void handlePhoto();
-void handleGallery();
-void handleEditor();
-void handleSDFile();
+static void webIndex();
+static void webLastPhoto();
+static void webGallery();
+static void webEditor();
+static void webSdFile();
 static void handleEditUpload();
 static void handleEditDone();
 static void handlePhotoList();
 static void handlePhotoDelete();
 static void handlePhotoRotate();
-
-void setupWebServer();   // forward declaration
 
 // ─── Web server ───────────────────────────────────────────
 
@@ -741,17 +743,23 @@ static void serveConnectivityChecks() {
     server.on("/ncsi.txt",        [] { server.send(200, "text/plain", "Microsoft NCSI"); });
 }
 
-void setupWebServer() {
-    server.on("/",          handleRoot);
-    server.on("/photo",     handlePhoto);
-    server.on("/gallery",   handleGallery);
-    server.on("/editor",    handleEditor);
-    server.on("/upload-edit", HTTP_POST, handleEditDone, handleEditUpload);
-    server.on("/api/photos", handlePhotoList);
+// Routes the pages request (nxo_gallery_page.h, nxo_editor_page.h) and the connectivity
+// checks; anything else falls through to webSdFile, which serves /sd/<photo>.
+static void webStart() {
+    struct Page { const char* uri; void (*fn)(); };
+    static const Page pages[] = {
+        { "/gallery",    webGallery },
+        { "/editor",     webEditor },
+        { "/photo",      webLastPhoto },
+        { "/api/photos", handlePhotoList },
+        { "/",           webIndex },
+    };
+    for (const Page& p : pages) server.on(p.uri, p.fn);
     server.on("/api/delete", HTTP_POST, handlePhotoDelete);
     server.on("/api/rotate", HTTP_POST, handlePhotoRotate);
+    server.on("/upload-edit", HTTP_POST, handleEditDone, handleEditUpload);
     serveConnectivityChecks();
-    server.onNotFound(handleSDFile);
+    server.onNotFound(webSdFile);
     server.begin();
     Serial.printf("http://%s\n", WiFi.softAPIP().toString().c_str());
 }
@@ -759,14 +767,15 @@ void setupWebServer() {
 // ─── SD ──────────────────────────────────────────────────────────────────────
 
 // Next free photo number; 0 if there's no SD.
+// From PHOTO_MAX on, it no longer checks whether the file exists.
+static const int PHOTO_MAX = 9999;
 static int nextPhotoNumber() {
-    if (!sdOK) return 0;
-    char name[32];
-    do {
-        photoCount++;
-        sprintf(name, "/PHOTO_%04d.JPG", photoCount);
-    } while (SD_MMC.exists(name) && photoCount < 9999);
-    return photoCount;
+    if (!sdMounted) return 0;
+    for (int n = photoSeq + 1;; n++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/PHOTO_%04d.JPG", n);
+        if (n >= PHOTO_MAX || !SD_MMC.exists(path)) return photoSeq = n;
+    }
 }
 
 // note goes in as a COM segment (FF FE) right after the SOI: any JPEG reader
@@ -788,18 +797,27 @@ static bool writeJpeg(const char* path, const uint8_t* buf, size_t len, const ch
 }
 
 // ─── FX intensity (0 = subtle, 1 = aggressive) ───────────────────────────────
-static float glitchFactor() {
-    // Fixed levels: chosen in the menu, they don't depend on the light.
-    if (fx.level == 1) return 0.30f;
-    if (fx.level == 2) return 0.60f;
-    if (fx.level == 3) return 0.92f;
-    // AUTO: the darker the scene, the stronger the effect.
-    float aec  = (float)vfAecValue / (float)AEC_MAX;
-    float gain = (float)vfAgcGain  / 30.0f;
-    return constrain(aec * 0.35f + gain * 0.65f, 0.05f, 0.95f);
+// The menu's LOW / MED / HIGH are fixed values. AUTO derives it from how much light the
+// sensor lacked: exposure and gain, each over its cap, mixed 35/65. Clamped so it's
+// never off nor at maximum.
+static const float FX_FIXED_LEVEL[3] = { 0.30f, 0.60f, 0.92f };
+static const float FX_AUTO_EXP_W = 0.35f, FX_AUTO_GAIN_W = 0.65f;
+static const float FX_AUTO_GAIN_TOP = 30.0f;
+static const float FX_AUTO_MIN = 0.05f, FX_AUTO_MAX = 0.95f;
+
+static float fxIntensity() {
+    if (fx.level >= 1 && fx.level <= 3) return FX_FIXED_LEVEL[fx.level - 1];
+    const float expUsed  = (float)sensorExp / (float)AEC_MAX;
+    const float gainUsed = (float)sensorGain / FX_AUTO_GAIN_TOP;
+    const float mix = expUsed * FX_AUTO_EXP_W + gainUsed * FX_AUTO_GAIN_W;
+    return mix < FX_AUTO_MIN ? FX_AUTO_MIN : mix > FX_AUTO_MAX ? FX_AUTO_MAX : mix;
 }
 
 // ─── Capture ─────────────────────────────────────────────────────────────────
+
+// Shutter button or encoder click: either one dismisses a blocking screen.
+static bool exitPressed() { return digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW; }
+static void waitRelease() { while (exitPressed()) delay(10); }
 
 // Exit of an error path: releases the reticle and turns the sensor off. The
 // camWake() in the loop powers it back up in viewfinder mode, so the viewfinder config
@@ -807,7 +825,7 @@ static float glitchFactor() {
 static void abortCapture() {
     nxo::capWaitStop();
     camSleep();
-    vfNeedsClear = true;
+    vfRepaint = true;
 }
 
 // Photo scaled to the panel (320x240 big-endian RGB565) for the negative and the develop.
@@ -830,16 +848,18 @@ static int jpegScaleFor(int width) {
     return JPEG_SCALE_EIGHTH;
 }
 
-int previewCallback(JPEGDRAW* pDraw) {
+// Copies each decoded block to _pvBuf row by row, cropped to _pvW x _pvH (the JPEG
+// may be rounded up to whole MCUs and spill past the edge).
+static int pvBlockCb(JPEGDRAW* blk) {
     if (!_pvBuf) return 1;
-    for (int y = 0; y < pDraw->iHeight; y++) {
-        int dy = pDraw->y + y;
-        if (dy < 0 || dy >= _pvH) continue;
-        for (int x = 0; x < pDraw->iWidth; x++) {
-            int dx = pDraw->x + x;
-            if (dx < 0 || dx >= _pvW) continue;
-            _pvBuf[dy * _pvW + dx] = pDraw->pPixels[y * pDraw->iWidth + x];
-        }
+    const int x0 = blk->x < 0 ? -blk->x : 0;
+    const int x1 = min(blk->iWidth, _pvW - blk->x);
+    if (x1 <= x0) return 1;
+    for (int row = 0; row < blk->iHeight; row++) {
+        const int y = blk->y + row;
+        if (y < 0 || y >= _pvH) continue;
+        memcpy(_pvBuf + y * _pvW + blk->x + x0, blk->pPixels + row * blk->iWidth + x0,
+               (size_t)(x1 - x0) * sizeof(uint16_t));
     }
     return 1;
 }
@@ -847,7 +867,7 @@ int previewCallback(JPEGDRAW* pDraw) {
 // Decodes buf into dst (PV_W x PV_H) at jpegScaleFor's scale and leaves the decoded size
 // in w/h. BIG_ENDIAN on purpose: it's drawn with writePixels(..., bigEndian=true).
 static bool pvDecode(const uint8_t* buf, size_t len, uint16_t* dst, int& w, int& h) {
-    if (!_jpeg.openRAM((uint8_t*)buf, (int)len, previewCallback)) return false;
+    if (!_jpeg.openRAM((uint8_t*)buf, (int)len, pvBlockCb)) return false;
     const int s = jpegScaleFor(_jpeg.getWidth()), d = s ? s : 1;
     w = min(_jpeg.getWidth() / d, PV_W);
     h = min(_jpeg.getHeight() / d, PV_H);
@@ -939,7 +959,7 @@ static void capAnimateWhile(volatile bool& done, uint32_t expectMs) {
 
 // Negative of the real photo, scan and develop. false = couldn't decode (the screen stays black).
 static bool capAnimatePhoto() {
-    bool ok = capPreviewFromJpeg(photoBuf, photoLen);
+    bool ok = capPreviewFromJpeg(shot.jpg, shot.len);
     nxo::capWaitStop();                 // the reticle releases the panel
     if (ok) capAnimate();
     return ok;
@@ -953,7 +973,7 @@ static void vfBandLabel(const char* text) {
 
 // Serial demo ('A'): replays the animation over the last photo in RAM, without saving anything.
 static void capDemo() {
-    if (!photoBuf) { Serial.println("[A] no photo in RAM: take one with P"); return; }
+    if (!shot.jpg) { Serial.println("[A] no photo in RAM: take one with P"); return; }
     nxo::capWaitStart(tft, "SENSOR"); delay(1000);
     for (int i = 1; i <= photoDiscards; i++) { nxo::capWaitPhase("EXPOSE"); delay(380); }
     nxo::capWaitPhase("SHOT"); delay(400); nxo::capWaitPhase("FX"); delay(300);
@@ -979,7 +999,7 @@ static bool capPreviewFromFx(const nxo::FxImage& img) {
 }
 
 // Look compression and SD save on core 0 while core 1 animates.
-// While it runs, photoBuf belongs only to this task.
+// While it runs, shot.jpg belongs only to this task.
 static nxo::FxImage*     sdFx;
 static char              sdFilename[32];
 static char              sdNote[160];
@@ -993,20 +1013,20 @@ static void storePhoto() {
     char tail[sizeof(sdNote)];
     strlcpy(tail, sdNote + sdNoteTail, sizeof(tail));
     // With scale > 1 the photo with effects comes out smaller than the sensor's: the original is written
-    // first as _O, before fxEncode replaces it in photoBuf.
+    // first as _O, before fxEncode replaces it in shot.jpg.
     char orig[32] = "";
     if (n && sdFx && sdFx->scale > 1.0f) {
         char note[sizeof(sdNote)];
         snprintf(note, sizeof(note), "NXO fx=OFF%s", tail);
         sprintf(orig, "/PHOTO_%04d_O.JPG", n);
-        if (!writeJpeg(orig, photoBuf, photoLen, note)) { SD_MMC.remove(orig); orig[0] = '\0'; }
+        if (!writeJpeg(orig, shot.jpg, shot.len, note)) { SD_MMC.remove(orig); orig[0] = '\0'; }
     }
     const bool hadLook = sdFx;
-    bool look = sdFx && nxo::fxEncode(*sdFx, &photoBuf, &photoLen);
+    bool look = sdFx && nxo::fxEncode(*sdFx, &shot.jpg, &shot.len);
     sdFx = nullptr;
-    // If compression failed, photoBuf is still the raw one and is saved as the photo.
+    // If compression failed, shot.jpg is still the raw one and is saved as the photo.
     if (hadLook && !look) snprintf(sdNote, sizeof(sdNote), "NXO fx=FAIL%s", tail);
-    sdSaved = n && writeJpeg(sdFilename, photoBuf, photoLen, sdNote);
+    sdSaved = n && writeJpeg(sdFilename, shot.jpg, shot.len, sdNote);
     // Without effects the _O is redundant. If the photo couldn't be written (with or without effects), the _O becomes
     // the photo, so it always shows up in the galleries; anything left half-written is deleted first.
     if (orig[0] && (!look || !sdSaved)) {
@@ -1021,10 +1041,10 @@ static void storeTask(void*) {
     vTaskDelete(nullptr);
 }
 
-// takePhoto's effects on core 0 while core 1 animates, and then compression and saving
+// shoot()'s effects on core 0 while core 1 animates, and then compression and saving
 // in the same task. Same priority as the loop: the half of the effects that fxProcess sends to
 // core 1 shares time with the animation, which is almost always in delay(). Its own JPEGDEC
-// lets the raw photo's preview be decoded at the same time with _jpeg. photoBuf isn't replaced or
+// lets the raw photo's preview be decoded at the same time with _jpeg. shot.jpg isn't replaced or
 // freed while it runs.
 static JPEGDEC fxJpeg;
 static struct {
@@ -1037,7 +1057,7 @@ static uint32_t fxExpectMs[2] = { 1500, 3000 };  // how long the effects task to
 
 static void fxTask(void*) {
     uint32_t t0 = millis();
-    fxJob.ok = nxo::fxDecodeProcess(fxJpeg, photoBuf, photoLen, fx, fxJob.gf, fxJob.scale, *fxJob.out);
+    fxJob.ok = nxo::fxDecodeProcess(fxJpeg, shot.jpg, shot.len, fx, fxJob.gf, fxJob.scale, *fxJob.out);
     fxJob.ms = millis() - t0;
     fxJob.done = true;
     xSemaphoreTake(fxGo, portMAX_DELAY);    // finishCapture already copied the preview: fxEncode frees rgb
@@ -1051,16 +1071,16 @@ static bool storeStart() {
     return xTaskCreatePinnedToCore(storeTask, "store", 24576, nullptr, 1, nullptr, 0) == pdPASS;
 }
 
-// Common ending for takePhoto and long exposure. fx = processed photo still to be compressed
-// (nullptr: photoBuf is already the final photo). animT0 = millis() of the negative if it was already scanned with the
+// Common ending for shoot() and long exposure. fx = processed photo still to be compressed
+// (nullptr: shot.jpg is already the final photo). animT0 = millis() of the negative if it was already scanned with the
 // raw photo in capBuf (0: the whole animation is still pending). Develops the photo bottom to top while it
 // compresses and saves, shows the name and waits for the shutter button (or 6 s).
 // The sensor stays in viewfinder mode: no need to reinit it when returning.
 static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
-    if (!photoBuf) {
+    if (!shot.jpg) {
         if (fx) free(fx->rgb);
         if (fxJob.parked) { fxJob.parked = false; xSemaphoreGive(fxGo); }
-        nxo::capWaitStop(); vfNeedsClear = true; return;
+        nxo::capWaitStop(); vfRepaint = true; return;
     }
     // Taking a photo counts as activity: long exposure can take
     // longer than the dim timeout and would come back with the screen already off.
@@ -1075,11 +1095,11 @@ static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
                : snprintf(sdNote, sizeof(sdNote), "NXO fx=%s", ::fx.any() ? "FAIL" : "OFF");
     sdNoteTail = n;
     snprintf(sdNote + n, sizeof(sdNote) - n, " aec=%d gain=%d ev=%d q=%d le=%d",
-             vfAecValue, vfAgcGain, evComp, camQualityNow, leSeconds);
+             sensorExp, sensorGain, evSteps, camQualityNow, longExpSecs);
     Serial.printf("[NOTE] %s\n", sdNote);
 
     uint32_t tA = animT0 ? animT0 : millis();
-    bool shown = fx ? capPreviewFromFx(*fx) : animT0 || (hdActive() ? capPreviewFromVf() : capPreviewFromJpeg(photoBuf, photoLen));
+    bool shown = fx ? capPreviewFromFx(*fx) : animT0 || (hdActive() ? capPreviewFromVf() : capPreviewFromJpeg(shot.jpg, shot.len));
     if (!sdDone) sdDone = xSemaphoreCreateBinary();
     sdFx = fx;
     sdFilename[0] = '\0';
@@ -1097,23 +1117,20 @@ static void finishCapture(nxo::FxImage* fx = nullptr, uint32_t animT0 = 0) {
     bool savedSD = sdSaved;
     const char* filename = sdFilename;
     ledDone(savedSD);               // the only use of the LED during capture: "done"
-    if (!shown) { vfNeedsClear = true; return; }
+    if (!shown) { vfRepaint = true; return; }
 
     // file name in the bottom band (same area as the viewfinder status line)
     const char* label = savedSD ? filename + 1 : "RAM (no SD)";
     vfBandLabel(label);
 
-    // Closes with the shutter button or the encoder click (whichever is wired)
-    unsigned long t0 = millis();
-    while (millis() - t0 < 6000) {
-        if (digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW) { delay(180); break; }
-        delay(10);
-    }
-    vfNeedsClear = true;
+    // The photo stays on screen for up to 6 s or until something is pressed
+    for (const unsigned long shownAt = millis(); millis() - shownAt < 6000; delay(10))
+        if (exitPressed()) { delay(180); break; }
+    vfRepaint = true;
 }
 
 // ─── Long exposure ───────────────────────────────────────────────────────────
-// XGA frames stacked over leSeconds with the sensor's AE free-running (nxo_longexp);
+// XGA frames stacked over longExpSecs with the sensor's AE free-running (nxo_longexp);
 // the average goes through the same look and the same ending as a normal photo. The viewfinder
 // already runs in XGA JPEG with converged exposure: it stacks without reinitializing the sensor.
 
@@ -1140,7 +1157,7 @@ static void leCollect(unsigned long ms) {
 }
 
 // Develops the stack into bgr (allocated before the accumulator: 2.4 MB contiguous isn't
-// always free afterwards) and leaves it as photoBuf. Frees bgr and the accumulator.
+// always free afterwards) and leaves it as shot.jpg. Frees bgr and the accumulator.
 static bool leDevelop(uint8_t* bgr) {
     const size_t bytes = (size_t)LE_W * LE_H * 3;
     bool ok = nxo::stackDevelop(bgr);
@@ -1153,12 +1170,23 @@ static bool leDevelop(uint8_t* bgr) {
     if (keep) memcpy(keep, jpg, len);
     free(jpg);
     if (!keep) return false;
-    free(photoBuf);
-    photoBuf = keep; photoLen = len; photoReady = true;
+    free(shot.jpg);
+    shot.jpg = keep; shot.len = len; shot.inRam = true;
     return true;
 }
 
-void takeLongExposure() {
+// Copies the sensor frame as the current photo. The previous one is released before allocating
+// so both aren't in PSRAM at the same time.
+static void shotFromFrame(const camera_fb_t* fb) {
+    free(shot.jpg);
+    shot.jpg = (uint8_t*)ps_malloc(fb->len);
+    if (!shot.jpg) return;
+    memcpy(shot.jpg, fb->buf, fb->len);
+    shot.len   = fb->len;
+    shot.inRam = true;
+}
+
+void shootLongExposure() {
     nxo::capWaitStart(tft, "SENSOR");
     if (!camWake()) { abortCapture(); return; }
     uint8_t* bgr = (uint8_t*)ps_malloc((size_t)LE_W * LE_H * 3);
@@ -1169,7 +1197,7 @@ void takeLongExposure() {
         delay(2000);
         abortCapture(); return;
     }
-    leCollect((unsigned long)leSeconds * 1000UL);
+    leCollect((unsigned long)longExpSecs * 1000UL);
     nxo::capWaitPhase("SHOT");
     if (!nxo::stackFrames()) { free(bgr); nxo::stackEnd(); abortCapture(); return; }
     if (!leDevelop(bgr)) { abortCapture(); return; }
@@ -1178,13 +1206,13 @@ void takeLongExposure() {
     bool hasLook = false;
     if (fx.any()) {
         nxo::capWaitPhase("FX");
-        hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, glitchFactor(), 1.0f, look);
+        hasLook = nxo::fxDecodeProcess(_jpeg, shot.jpg, shot.len, fx, fxIntensity(), 1.0f, look);
     }
     finishCapture(hasLook ? &look : nullptr);
 }
 
-void takePhoto() {
-    if (leSeconds > 0) { takeLongExposure(); return; }
+void shoot() {
+    if (longExpSecs > 0) { shootLongExposure(); return; }
 
     nxo::capWaitStart(tft, "SENSOR");   // shutter: animated reticle on core 0
     uint32_t tT0 = millis();
@@ -1217,14 +1245,8 @@ void takePhoto() {
         abortCapture(); return;
     }
 
-    if (photoBuf) { free(photoBuf); photoBuf = nullptr; }
-    photoBuf = (uint8_t*)ps_malloc(fb->len);
-    if (photoBuf) {
-        memcpy(photoBuf, fb->buf, fb->len);
-        photoLen   = fb->len;
-        photoReady = true;
-    }
-    esp_camera_fb_return(fb); fb = nullptr;
+    shotFromFrame(fb);
+    esp_camera_fb_return(fb);
 
     // The look (nxo_fx): decodes, filters and recompresses. If it fails, the photo stays raw.
     // The effects start first; the raw photo's preview is decoded at the same time and the
@@ -1232,14 +1254,14 @@ void takePhoto() {
     nxo::FxImage look;
     bool hasLook = false;
     uint32_t animT0 = 0;
-    if (photoBuf && fx.any()) {
+    if (shot.jpg && fx.any()) {
         const bool hd = hdActive();
         if (!sdDone) sdDone = xSemaphoreCreateBinary();
         if (!fxGo) fxGo = xSemaphoreCreateBinary();
-        fxJob.out = &look; fxJob.gf = glitchFactor(); fxJob.scale = hd ? HD_FX_SCALE : 1.0f; fxJob.ok = false; fxJob.done = false; fxJob.store = false;
+        fxJob.out = &look; fxJob.gf = fxIntensity(); fxJob.scale = hd ? HD_FX_SCALE : 1.0f; fxJob.ok = false; fxJob.done = false; fxJob.store = false;
         fxJob.parked = sdDone && fxGo && xTaskCreatePinnedToCore(fxTask, "fx", 24576, nullptr, 1, nullptr, 0) == pdPASS;
         if (fxJob.parked) {
-            bool pv = hd ? capPreviewFromVf() : capPreviewFromJpeg(photoBuf, photoLen);
+            bool pv = hd ? capPreviewFromVf() : capPreviewFromJpeg(shot.jpg, shot.len);
             nxo::capWaitStop();                 // the reticle releases the panel
             if (pv) { animT0 = millis(); capAnimateWhile(fxJob.done, fxExpectMs[hd]); }
             else while (!fxJob.done) delay(5);
@@ -1247,7 +1269,7 @@ void takePhoto() {
             if (hasLook) fxExpectMs[hd] = fxJob.ms;
         } else {
             nxo::capWaitPhase("FX");
-            hasLook = nxo::fxDecodeProcess(_jpeg, photoBuf, photoLen, fx, fxJob.gf, fxJob.scale, look);
+            hasLook = nxo::fxDecodeProcess(_jpeg, shot.jpg, shot.len, fx, fxJob.gf, fxJob.scale, look);
         }
     }
 
@@ -1258,7 +1280,7 @@ void takePhoto() {
 // The page edits on the phone and uploads the result; here it's only served and saved
 // as <original>_E.JPG, next to the original photo in the gallery.
 
-void handleEditor() {
+static void webEditor() {
     server.send_P(200, "text/html", EDITOR_HTML);
 }
 
@@ -1269,7 +1291,7 @@ static bool   editOk = false;
 static String editTargetPath() {
     String base;
     if (server.hasArg("ram")) {
-        char b[16]; snprintf(b, sizeof(b), "PHOTO_%04d", photoCount); base = b;
+        char b[16]; snprintf(b, sizeof(b), "PHOTO_%04d", photoSeq); base = b;
     } else {
         base = server.arg("name");
         int dot = base.lastIndexOf('.');
@@ -1286,7 +1308,7 @@ static void handleEditUpload() {
     switch (up.status) {
         case UPLOAD_FILE_START:
             editPath = editTargetPath();
-            editOk = sdOK;
+            editOk = sdMounted;
             if (editOk) {
                 SD_MMC.remove(editPath);            // re-editing replaces the previous copy
                 editFile = SD_MMC.open(editPath, FILE_WRITE);
@@ -1300,7 +1322,7 @@ static void handleEditUpload() {
         case UPLOAD_FILE_ABORTED:
             if (editFile) editFile.close();
             if (up.status == UPLOAD_FILE_ABORTED) editOk = false;
-            if (!editOk && sdOK) SD_MMC.remove(editPath);
+            if (!editOk && sdMounted) SD_MMC.remove(editPath);
             break;
         default: break;
     }
@@ -1313,7 +1335,6 @@ static void handleEditDone() {
 
 // Scans the SD root for PHOTO_NNNN.JPG. Returns the highest number; if
 // have isn't null, marks in it (one bit per number, PHOTO_MAX + 1 bits) the ones that exist.
-static const int PHOTO_MAX = 9999;
 static int sdScanPhotos(uint8_t* have) {
     int top = 0;
     File root = SD_MMC.open("/");
@@ -1341,12 +1362,12 @@ static bool photoNameOk(const String& n) {
     return n.endsWith(".JPG") || n.endsWith(".jpg");
 }
 
-void handleRoot() {
+static void webIndex() {
     server.sendHeader("Location", "/gallery");
     server.send(302, "text/plain", "");
 }
 
-void handleGallery() {
+static void webGallery() {
     if (server.hasArg("portal")) markPortalVisited();
     server.send_P(200, "text/html", GALLERY_HTML);
 }
@@ -1356,10 +1377,10 @@ static void sendAsDownload(const char* name) {
     if (server.hasArg("dl")) server.sendHeader("Content-Disposition", String("attachment; filename=\"") + name + "\"");
 }
 
-void handlePhoto() {
-    if (!photoReady) { server.send(404, "text/plain", "no photo"); return; }
+static void webLastPhoto() {
+    if (!shot.inRam) { server.send(404, "text/plain", "no photo"); return; }
     sendAsDownload("LAST.JPG");
-    server.send_P(200, "image/jpeg", (const char*)photoBuf, photoLen);
+    server.send_P(200, "image/jpeg", (const char*)shot.jpg, shot.len);
 }
 
 static int byNameDesc(const void* a, const void* b) { return strcmp((const char*)b, (const char*)a); }
@@ -1367,7 +1388,7 @@ static int byNameDesc(const void* a, const void* b) { return strcmp((const char*
 static void handlePhotoList() {
     static char names[512][32];         // fixed 16 KB in BSS: listing doesn't touch the heap
     int count = 0;
-    if (sdOK) {
+    if (sdMounted) {
         File dir = SD_MMC.open("/");
         for (File f = dir.openNextFile(); f && count < 512; f = dir.openNextFile()) {
             String n = f.name();
@@ -1381,7 +1402,7 @@ static void handlePhotoList() {
     server.send(200, "application/json", "");
     char head[48];
     snprintf(head, sizeof(head), "{\"sd\":%s,\"ram\":%s,\"photos\":[",
-             sdOK ? "true" : "false", photoReady ? "true" : "false");
+             sdMounted ? "true" : "false", shot.inRam ? "true" : "false");
     server.sendContent(head);
     for (int i = 0; i < count; i++) {
         char item[40];
@@ -1437,22 +1458,22 @@ static bool rotatePhoto(const String& path) {
 
 static void handlePhotoRotate() {
     const String name = server.arg("name");
-    if (!sdOK || !photoNameOk(name)) { server.send(400, "text/plain", "bad name"); return; }
+    if (!sdMounted || !photoNameOk(name)) { server.send(400, "text/plain", "bad name"); return; }
     if (!rotatePhoto("/" + name)) { server.send(500, "text/plain", "rotate failed"); return; }
     server.send(200, "text/plain", "ok");
 }
 
 static void handlePhotoDelete() {
     const String name = server.arg("name");
-    if (!sdOK || !photoNameOk(name)) { server.send(400, "text/plain", "bad name"); return; }
+    if (!sdMounted || !photoNameOk(name)) { server.send(400, "text/plain", "bad name"); return; }
     if (!SD_MMC.remove("/" + name)) { server.send(404, "text/plain", "not found"); return; }
     server.send(200, "text/plain", "ok");
 }
 
-void handleSDFile() {
+static void webSdFile() {
     const String uri = server.uri();
     const String name = uri.startsWith("/sd/") ? uri.substring(4) : String();
-    if (!sdOK || !photoNameOk(name)) { server.send(404, "text/plain", "not found"); return; }
+    if (!sdMounted || !photoNameOk(name)) { server.send(404, "text/plain", "not found"); return; }
     File f = SD_MMC.open("/" + name, FILE_READ);
     if (!f) { server.send(404, "text/plain", "not found"); return; }
     server.sendHeader("Cache-Control", "max-age=86400");
@@ -1491,7 +1512,6 @@ void setup() {
     // enclosure, so the whole panel is rotated at once: UI and viewfinder together.
     tft.setRotation(3);
     tft.fillScreen(ST77XX_BLACK);
-    photoBuf = nullptr;
 
     Serial.printf("[TFT] canvas=%dx%d rot=%d\n", tft.width(), tft.height(), (int)tft.getRotation());
 
@@ -1511,9 +1531,9 @@ void setup() {
 
     nxo::bootCheckBegin(tft, nxo::CHK_SD);
     SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN);
-    sdOK = SD_MMC.begin("/sdcard", true);
-    if (sdOK) photoCount = sdScanPhotos(nullptr);
-    nxo::bootCheckEnd(tft, nxo::CHK_SD, sdOK);
+    sdMounted = SD_MMC.begin("/sdcard", true);
+    if (sdMounted) photoSeq = sdScanPhotos(nullptr);
+    nxo::bootCheckEnd(tft, nxo::CHK_SD, sdMounted);
 
     // The radio starts off: the camera's own network is turned on from the WIFI menu.
     nxo::bootCheckBegin(tft, nxo::CHK_WIFI);
@@ -1527,65 +1547,77 @@ void setup() {
     }
 
     tft.fillScreen(ST77XX_BLACK);
-    vfNeedsClear = true;
+    vfRepaint = true;
 }
 
 // ─── Timer ───────────────────────────────────────────────────────────────────
 
-// Countdown: big centered digit; LED green -> amber -> red
-// pulsing faster and faster, meant to be watched from the front for a selfie.
-void runCountdown() {
-    unsigned long total   = (unsigned long)timerSecs * 1000;
-    unsigned long endTime = millis() + total;
-    int lastSec = -1;
+// Countdown meant to be watched from the front for a selfie: big centered digit and
+// the LED blinking faster and faster (800 ms cycle at the start, 100 ms at the end),
+// green while 3 s or more remain, amber at 2 and red at 1.
 
+static void timerDigit(int secs) {
+    char txt[4];
+    snprintf(txt, sizeof(txt), "%d", secs);
+    tft.fillRect(0, nxo::U(70), nxo::SCREEN_W, nxo::U(130), ST77XX_BLACK);
+    nxo::textCentered(tft, txt, 0, nxo::U(88), nxo::SCREEN_W, nxo::TS(8), nxo::pal.wht);
+}
+
+static void timerLedOn(int secs) {
+    if (secs >= 3)      ledRGB(0, 255, 0);
+    else if (secs == 2) ledRGB(255, 140, 0);
+    else                ledRGB(255, 0, 0);
+}
+
+static void runSelfTimer() {
+    const unsigned long spanMs = (unsigned long)selfTimerSecs * 1000;
+    const unsigned long endsAt = millis() + spanMs;
     tft.fillScreen(ST77XX_BLACK);
     nxo::drawHeader(tft, "TIMER");
-
-    while (millis() < endTime) {
-        unsigned long remaining = endTime - millis();
-        int sec = (int)((remaining + 999) / 1000);
-        if (sec != lastSec) {
-            lastSec = sec;
-            char buf[4];
-            snprintf(buf, sizeof(buf), "%d", sec);
-            tft.fillRect(0, nxo::U(70), nxo::SCREEN_W, nxo::U(130), ST77XX_BLACK);
-            nxo::textCentered(tft, buf, 0, nxo::U(88), nxo::SCREEN_W, nxo::TS(8), nxo::pal.wht);
-        }
-        // color by time remaining: 3+ s green, 2 s amber, 1 s red
-        uint8_t r = sec >= 3 ? 0 : 255, g = sec >= 3 ? 255 : sec == 2 ? 140 : 0;
-        unsigned long period = 100 + (700UL * remaining / total);
-        unsigned long half   = period / 2;
-        ledRGB(r, g, 0);
-        delay(half);
-        if (millis() >= endTime) break;
+    int onScreen = -1;
+    for (unsigned long now = millis(); now < endsAt; now = millis()) {
+        const unsigned long left = endsAt - now;
+        const int secs = (int)((left + 999) / 1000);   // rounded up: the first digit is selfTimerSecs
+        if (secs != onScreen) { timerDigit(secs); onScreen = secs; }
+        const unsigned long halfMs = (100 + 700UL * left / spanMs) / 2;
+        timerLedOn(secs);
+        delay(halfMs);
+        if (millis() >= endsAt) break;   // the last half cycle isn't completed: shoot now
         ledOff();
-        delay(half);
+        delay(halfMs);
     }
     ledOff();
 }
 
-void wifiDisconnect() {
-    dnsServer.stop();
-    server.stop();
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
-    wifiAP = false;
-}
+// ─── Own network (SoftAP without password) ───────────────────────────────────
 
 static const char* AP_SSID = "NXO-CAM";
 
-void switchToDirectAP() {
+// Releases the server and the SoftAP; what the radio does afterwards is up to the caller.
+static void apTeardown() {
     server.stop();
     WiFi.softAPdisconnect(true);
+}
+
+static void apClose() {
+    dnsServer.stop();
+    apTeardown();
+    WiFi.mode(WIFI_OFF);
+    apOn = false;
+}
+
+// The DNS answers everything with the camera's IP: that way the phones' connectivity
+// checks reach the server and open the captive portal.
+static void apOpen() {
+    apTeardown();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID);   // no password: direct access
-    wifiAP = true;
+    WiFi.softAP(AP_SSID);
+    apOn = true;
     portalSeenCount = 0;
     delay(200);
-    dnsServer.start(53, "*", WiFi.softAPIP());   // the connectivity checks reach the server
-    setupWebServer();
+    dnsServer.start(53, "*", WiFi.softAPIP());
+    webStart();
 }
 
 
@@ -1604,11 +1636,8 @@ static void apService() {
     blNoteActivity();
 }
 
-static bool exitPressed() { return digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW; }
-static void waitRelease() { while (exitPressed()) delay(10); }
-
 static void startAp() {
-    if (!wifiAP) switchToDirectAP();      // already on: don't cut off the connected phone
+    if (!apOn) apOpen();      // already on: don't cut off the connected phone
     apLastActive = millis();
 }
 
@@ -1642,17 +1671,17 @@ static void showApQr() {
 
 // Called from the loop: turns the network off after AP_IDLE_MS without phones.
 static void apIdleCheck() {
-    if (!wifiAP) return;
+    if (!apOn) return;
     if (apHasClients()) { apLastActive = millis(); return; }
     if (millis() - apLastActive < AP_IDLE_MS) return;
     Serial.println("[WIFI] network off due to inactivity");
-    wifiDisconnect();
-    vfNeedsClear = true;
+    apClose();
+    vfRepaint = true;
 }
 
 
 // ─── M2 menu + encoder ───────────────────────────────────────────────────────
-// Two levels: STATE_MENU = the dial moves the tab; STATE_FOCUS = the dial
+// Two levels: UI_TABS = the dial moves the tab; UI_PANEL = the dial
 // acts inside the panel (value, cursor). Short click enters/confirms, long
 // click goes back one level. The shutter button in the menu equals a short click.
 
@@ -1691,21 +1720,21 @@ static void briNext() {
 }
 
 static void syncModel() {
-    mm.expIdx  = secsIdx(leSeconds);
-    mm.tmrIdx  = secsIdx(timerSecs);
+    mm.expIdx  = secsIdx(longExpSecs);
+    mm.tmrIdx  = secsIdx(selfTimerSecs);
     for (int i = 0; i < nxo::FX_N; i++) mm.fx[i] = fxRowGet(i);
     mm.fxLevel = fx.level;
     mm.bright  = tftBrightness;
     mm.hd      = hdMode;
     mm.hdOn    = hdActive();
-    mm.wifiStatus = wifiAP ? "AP MODE" : "OFFLINE";
+    mm.wifiStatus = apOn ? "AP MODE" : "OFFLINE";
 }
 
 static const char* wifiShort() {
-    return wifiAP ? "AP" : nullptr;
+    return apOn ? "AP" : nullptr;
 }
 
-static void goVF()        { appState = STATE_VF; vfNeedsClear = true; }
+static void goVF()        { uiMode = UI_VIEWFINDER; vfRepaint = true; }
 
 // ─── Photo viewer (GALLERY → VIEW PHOTOS) ───────────────────────────────────
 // Starts at the last photo and the dial goes through the earlier ones. View only: no editing or deleting.
@@ -1745,8 +1774,8 @@ static void viewShow() {
 static void viewOpen() {
     const int bytes = PHOTO_MAX / 8 + 1;
     if (!viewHave) viewHave = (uint8_t*)ps_malloc(bytes);
-    appState = STATE_VIEW;
-    if (viewHave) { memset(viewHave, 0, bytes); viewTop = sdOK ? sdScanPhotos(viewHave) : 0; }
+    uiMode = UI_PHOTOS;
+    if (viewHave) { memset(viewHave, 0, bytes); viewTop = sdMounted ? sdScanPhotos(viewHave) : 0; }
     viewCur = viewHave ? viewTop : 0;
     if (!viewCur) { nxo::screenMessage(tft, "GALLERY", "NO PHOTOS", nullptr, nxo::pal.main); return; }
     viewShow();
@@ -1764,11 +1793,11 @@ static void viewTurn(int dir) {
     }
     if (n != viewCur) { viewCur = n; viewShow(); }
 }
-static void redrawPanel() { syncModel(); nxo::menuDrawPanel(tft, mm, menuTab, appState == STATE_FOCUS); }
-static void openMenu()    { appState = STATE_MENU; syncModel(); nxo::menuDrawAll(tft, mm, menuTab, false); }
+static void redrawPanel() { syncModel(); nxo::menuDrawPanel(tft, mm, menuTab, uiMode == UI_PANEL); }
+static void openMenu()    { uiMode = UI_TABS; syncModel(); nxo::menuDrawAll(tft, mm, menuTab, false); }
 
 static void leaveFocus() {
-    appState = STATE_MENU;
+    uiMode = UI_TABS;
     if (menuTab == nxo::T_FX || menuTab == nxo::T_SET || menuTab == nxo::T_GAL) redrawPanel();   // turns the cursor off
     else nxo::menuDrawFocus(tft, menuTab, false);
 }
@@ -1776,7 +1805,7 @@ static void leaveFocus() {
 // Dial rotation. dir = +1 next / -1 previous
 static void menuTurn(int dir) {
     using namespace nxo;
-    if (appState == STATE_MENU) {
+    if (uiMode == UI_TABS) {
         uint8_t prev = menuTab;
         menuTab = (uint8_t)((menuTab + N_TABS + dir) % N_TABS);
         menuDrawTabs(tft, prev, menuTab);
@@ -1807,18 +1836,18 @@ static void menuTurn(int dir) {
 // Short click (encoder or shutter button)
 static void menuClick() {
     using namespace nxo;
-    if (appState == STATE_VIEW) return;
-    if (appState == STATE_MENU) {
+    if (uiMode == UI_PHOTOS) return;
+    if (uiMode == UI_TABS) {
         if (menuTab == T_EXIT) { goVF(); return; }
-        appState = STATE_FOCUS;
+        uiMode = UI_PANEL;
         redrawPanel();
         return;
     }
     switch (menuTab) {
         case T_SET:
             switch (mm.setSel) {
-                case 0: leSeconds = SECS_VAL[(mm.expIdx + 1) % 4]; vfApplyExposure(); break;
-                case 1: timerSecs = SECS_VAL[(mm.tmrIdx + 1) % 4]; break;
+                case 0: longExpSecs = SECS_VAL[(mm.expIdx + 1) % 4]; vfApplyExposure(); break;
+                case 1: selfTimerSecs = SECS_VAL[(mm.tmrIdx + 1) % 4]; break;
                 case 2: hdMode = !hdMode; hdSave(); break;
                 default: briNext(); break;
             }
@@ -1840,9 +1869,9 @@ static void menuClick() {
 
 // Long click: one level back. Does nothing in the viewfinder.
 static void menuLong() {
-    if (appState == STATE_FOCUS) leaveFocus();
-    else if (appState == STATE_MENU) goVF();
-    else if (appState == STATE_VIEW) openMenu();
+    if (uiMode == UI_PANEL) leaveFocus();
+    else if (uiMode == UI_TABS) goVF();
+    else if (uiMode == UI_PHOTOS) openMenu();
 }
 
 // ─── Encoder push button: short confirms, long goes back ────────────────────
@@ -1869,62 +1898,70 @@ void handleEncoderClick() {
     EncClick c = readEncoderClick();
     if (c == ENC_NONE) return;
     if (c == ENC_LONG) { menuLong(); return; }
-    if (appState == STATE_VF) openMenu();
+    if (uiMode == UI_VIEWFINDER) openMenu();
     else menuClick();
 }
 
-void handleButton() {
-    static bool          lastBtn   = HIGH;
-    static unsigned long pressTime = 0;
-    bool btn = digitalRead(BTN_PIN);
-    if (btn == LOW && lastBtn == HIGH) pressTime = millis();
-    if (btn == HIGH && lastBtn == LOW && (millis() - pressTime > 30)) {
-        if (appState == STATE_VF) {
-            if (timerSecs > 0) runCountdown();
-            takePhoto();
-        } else {
-            goVF();
-        }
-    }
-    lastBtn = btn;
+// Shutter button: acts on release, if it was held more than 30 ms (bounce). In the viewfinder it takes
+// the photo (with the countdown first if TIMER is on); on any other screen it
+// returns to the viewfinder.
+static void pollShutter() {
+    static bool          held   = false;
+    static unsigned long downAt = 0;
+    const bool down = digitalRead(BTN_PIN) == LOW;
+    if (down == held) return;
+    held = down;
+    if (down) { downAt = millis(); return; }
+    if (millis() - downAt <= 30) return;
+    if (uiMode != UI_VIEWFINDER) { goVF(); return; }
+    if (selfTimerSecs) runSelfTimer();
+    shoot();
 }
 
-void handleMenuInput() {
-    static unsigned long lastMove = 0;
-    if (appState == STATE_VIEW) {        // loading a photo takes a while: steps that arrive in the meantime are added up
-        int sum = 0;
-        for (int d = encStep(); d; d = encStep()) sum += d;
-        if (sum) viewTurn(-sum);
+// Dial outside the viewfinder. In the photo viewer loading an image takes a while, so the steps that
+// arrived in the meantime are applied together; in the menu it goes one at a time, with 30 ms between steps.
+static void menuDial() {
+    if (uiMode == UI_PHOTOS) {
+        int steps = 0;
+        while (int d = encStep()) steps += d;
+        if (steps) viewTurn(-steps);
         return;
     }
-    if (millis() - lastMove < 30) return;
-    int d = encStep();
-    if (d) { menuTurn(-d); lastMove = millis(); }
+    static unsigned long stepAt = 0;
+    if (millis() - stepAt < 30) return;
+    if (int d = encStep()) { menuTurn(-d); stepAt = millis(); }
 }
 
-
-void handleVfInput() {
-    static unsigned long lastMove = 0;
-    if (appState != STATE_VF) return;
-
-    if (millis() - lastMove < 60) return;
-
-    int d = encStep();
-    int newEv = evComp;
-    if      (d > 0 && evComp < 3)  newEv++;
-    else if (d < 0 && evComp > -3) newEv--;
-    if (newEv == evComp) return;
-
-    evComp = newEv;
-    lastMove = millis();
-    vfApplyExposure();   // no framebuffer held: safe for SCCB
+// Dial in the viewfinder: EV compensation one step at a time between -3 and +3, with 60 ms between steps. It's
+// called without a framebuffer held, so it can write the sensor over SCCB.
+static void vfDial() {
+    static unsigned long stepAt = 0;
+    if (uiMode != UI_VIEWFINDER || millis() - stepAt < 60) return;
+    const int turned = evSteps + encStep();
+    const int ev = turned < -3 ? -3 : turned > 3 ? 3 : turned;
+    if (ev == evSteps) return;
+    evSteps = ev;
+    stepAt = millis();
+    vfApplyExposure();
 }
 
 // ─── Main loop ───────────────────────────────────────────────────────────────
 
+// Serial heartbeat once per second with the viewfinder loop count in that second (the fps).
+// If it stops coming out, fb_get hung.
+static void vfHeartbeat() {
+    static uint32_t frames = 0;
+    static unsigned long windowAt = 0;
+    ++frames;
+    if (millis() - windowAt < 1000) return;
+    Serial.printf("[DBG] heap:%u fps:%u\n", esp_get_free_heap_size(), frames);
+    frames = 0;
+    windowAt = millis();
+}
+
 void loop() {
     serialDebugPoll();
-    if (wifiAP) {
+    if (apOn) {
         dnsServer.processNextRequest();
         server.handleClient();
         apIdleCheck();
@@ -1936,38 +1973,26 @@ void loop() {
     if (digitalRead(BTN_PIN) == LOW || digitalRead(ENC_SW) == LOW) blNoteActivity();
     blUpdate();
 
-    handleButton();
+    pollShutter();
     handleEncoderClick();
 
     // The sensor only runs in the viewfinder: in the menu it's off.
-    // Decided before handleVfInput, which writes sensor registers.
-    if (appState != STATE_VF) camSleep();
-    else                                   camWake();
-
-    handleVfInput();
-
-    if (appState != STATE_VF) {
-        handleMenuInput();
+    if (uiMode != UI_VIEWFINDER) {
+        camSleep();
+        menuDial();
         // Without the camera nothing paces the loop. Without this the CPU spins
         // idle at 240 MHz. The dial is interrupt-driven, so it doesn't miss steps.
         delay(10);
         return;
     }
+    camWake();   // before vfDial, which writes sensor registers
+    vfDial();
 
-    // diagnostics: heartbeat every second; if it stops printing, fb_get hung
-    static unsigned long lastDbg = 0;
-    static uint32_t dbgFrames = 0;
-    dbgFrames++;
-    if (millis() - lastDbg >= 1000) {
-        Serial.printf("[DBG] heap:%u fps:%u\n",
-            esp_get_free_heap_size(), dbgFrames);
-        dbgFrames = 0;
-        lastDbg = millis();
-    }
+    vfHeartbeat();
 
-    if (vfNeedsClear) {
+    if (vfRepaint) {
+        vfRepaint = false;
         tft.fillScreen(ST77XX_BLACK);
-        vfNeedsClear = false;
         syncModel(); nxo::vfDrawStatus(tft, mm, wifiShort());
     }
 
@@ -1987,7 +2012,7 @@ void loop() {
     nullCount = 0;
 
     // measure luma before processing: SCCB goes AFTER fb_return so it doesn't block the DMA
-    bool doAE = (++vfFrameCnt % 6 == 0);   // every 6 frames, re-read what the sensor measured
+    bool doAE = (++vfFrameNo % 6 == 0);   // every 6 frames, re-read what the sensor measured
     bool needLuma = dbgLumaFrames > 0 || dbgDumpReq;
     uint8_t* px = fb->buf;                             // big-endian RGB565, fw×fh
     int fw = (int)fb->width, fh = (int)fb->height;
@@ -1999,7 +2024,7 @@ void loop() {
         if (!ok) return;
         px = (uint8_t*)vfFrame; fw = nxo::SCREEN_W; fh = nxo::SCREEN_H;
     }
-    int  aeLuma = needLuma ? measureLuma(px, fw, fh) : 0;
+    int  aeLuma = needLuma ? frameLuma(px, fw, fh) : 0;
 
     // The frame is already panel-sized: 1:1 blit, no scaling or centering.
     // Only the first VF_H_VIS rows: the status line sits below.
@@ -2017,7 +2042,7 @@ void loop() {
     // afterwards made the corners and crosshair disappear ~30 ms per frame (they flickered).
     fbCanvas.attach(px, fw, srcY0, vfW, vfH);
     nxo::vfDrawHud(fbCanvas);
-    if (evComp != 0) nxo::vfDrawEv(fbCanvas, evComp);
+    if (evSteps != 0) nxo::vfDrawEv(fbCanvas, evSteps);
     serialDebugFrame(px, fw, fh, aeLuma);   // the dump includes the HUD, so it can be verified
 
     tft.startWrite();
@@ -2029,9 +2054,9 @@ void loop() {
     if (fb) esp_camera_fb_return(fb);   // frees the DMA before any SCCB call
 
     // With EV=0 the sensor is in charge: its exposure is copied for the photo and the AUTO FX.
-    if (doAE) camReadExposure(vfAecValue, vfAgcGain);   // SCCB outside the DMA window
-    if (dbgPhotoReq) { dbgPhotoReq = false; takePhoto(); return; }
-    if (dbgAnimReq)  { dbgAnimReq = false; capDemo(); vfNeedsClear = true; return; }
+    if (doAE) camReadExposure(sensorExp, sensorGain);   // SCCB outside the DMA window
+    if (dbgPhotoReq) { dbgPhotoReq = false; shoot(); return; }
+    if (dbgAnimReq)  { dbgAnimReq = false; capDemo(); vfRepaint = true; return; }
 
-    drawViewfinderOverlay();
+    vfStatusRefresh();
 }
