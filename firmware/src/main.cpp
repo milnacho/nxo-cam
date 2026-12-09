@@ -1351,8 +1351,14 @@ void handleGallery() {
     server.send_P(200, "text/html", GALLERY_HTML);
 }
 
+// ?dl requests the photo as an attachment: that way Android's "sign in" window also saves it
+static void sendAsDownload(const char* name) {
+    if (server.hasArg("dl")) server.sendHeader("Content-Disposition", String("attachment; filename=\"") + name + "\"");
+}
+
 void handlePhoto() {
     if (!photoReady) { server.send(404, "text/plain", "no photo"); return; }
+    sendAsDownload("LAST.JPG");
     server.send_P(200, "image/jpeg", (const char*)photoBuf, photoLen);
 }
 
@@ -1450,6 +1456,7 @@ void handleSDFile() {
     File f = SD_MMC.open("/" + name, FILE_READ);
     if (!f) { server.send(404, "text/plain", "not found"); return; }
     server.sendHeader("Cache-Control", "max-age=86400");
+    sendAsDownload(name.c_str());
     server.streamFile(f, "image/jpeg");
     f.close();
 }
