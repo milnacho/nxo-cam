@@ -79,6 +79,8 @@ Prices are what I paid (the ones marked ~ are estimates), not counting shipping 
 
 Pins: screen `SCK 47 · SDA 45 · CS 43 · DC 14 · RST 21 · BL 44` · shutter `41` · encoder `A 1 · B 2 · SW 42`. The shutter and the encoder switch to GND (the firmware uses the internal pull-ups). The camera and the microSD slot come already wired on the board.
 
+Power: the battery goes to `B+` / `B−` on the TP4056. `OUT+` goes through the switch to the board's `5V` pin, and `OUT−` to `GND`. There's no boost converter: the board runs straight off the battery voltage. The switch sits after the charger, so the battery charges with the camera off. My TP4056 board doesn't charge from a USB-C to USB-C cable (it has no CC resistors); a USB-A to USB-C cable works.
+
 ### Enclosure
 
 ![Exploded enclosure](case/build/render/4-exploded.png)
